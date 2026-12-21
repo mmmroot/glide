@@ -56,7 +56,15 @@ private func safari() throws -> pid_t {
     return app.processIdentifier
 }
 
-private func checkCover(_ pid: pid_t) throws {
+private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    guard let position = try attribute(window, "AXPosition"),
+          let dimensions = try attribute(window, "AXSize"),
+          CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID(),
+          AXValueGetValue(position as! AXValue, .cgPoint, &point),
+          AXValueGetValue(dimensions as! AXValue, .cgSize, &size) else { throw Stop.unavailable }
+    let frame = CGRect(origin: point, size: size)
     guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                   kCGNullWindowID) as? [[String: Any]] else { throw Stop.unavailable }
     var above = [CGRect]()
@@ -66,7 +74,7 @@ private func checkCover(_ pid: pid_t) throws {
               let layer = row[kCGWindowLayer as String] as? Int,
               let owner = row[kCGWindowOwnerPID as String] as? pid_t else { throw Stop.unavailable }
         if layer == 0 && owner == pid {
-            try check(!above.contains { $0.intersects(rect) })
+            try check(unobstructed(frame, candidate: rect, above: above))
             return
         }
         if layer >= 0 && rect.width > 1 && rect.height > 1 { above.append(rect) }
@@ -82,12 +90,12 @@ private struct Snapshot {
 
 private func snapshot(_ pid: pid_t) throws -> Snapshot {
     try check(try safari() == pid)
-    try checkCover(pid)
     let app = AXUIElementCreateApplication(pid)
     try check(AXUIElementSetMessagingTimeout(app, 1) == .success)
     let windows = try children(app, "AXWindows")
     try check(windows.count == 1)
     let window = windows[0]
+    try checkCover(pid, window)
     try check(try attribute(window, "AXMinimized") as? Bool == false)
     try check(try attribute(window, "AXModal") as? Bool == false)
     try check(try attribute(window, "AXMain") as? Bool == true)
@@ -100,7 +108,7 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
         try check(depth <= 80 && seen.count < 5000 && seen.insert(node).inserted)
         guard let role = try attribute(node, "AXRole") as? String else { throw Stop.unavailable }
         let subrole = try attribute(node, "AXSubrole") as? String
-        guard result.inspect(role, subrole) else {
+        guard result.inspect(role, subrole, insidePage: insidePage) else {
             try check(!result.blocked)
             continue
         }
@@ -116,14 +124,14 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
             }
             if items.count == 1, try attribute(items[0], "AXRole") as? String == "AXStaticText",
                let text = try attribute(items[0], "AXValue") as? String { labels.insert(text) }
-            if labels.count == 1, let label = labels.first { result.headings.append(label) }
+            result.heading(Array(labels))
         }
         try check(seen.count + stack.count + items.count <= 5000)
         stack.append(contentsOf: items.map { ($0, depth + 1, insidePage || role == "AXWebArea") })
     }
     guard let page else { throw Stop.unavailable }
     try check(try safari() == pid)
-    try checkCover(pid)
+    try checkCover(pid, window)
     return Snapshot(window: window, page: page, evidence: result)
 }
 
@@ -133,7 +141,7 @@ enum Observe {
         signal(SIGALRM) { _ in _exit(2) }
         alarm(30)
         var hardware = [CChar](repeating: 0, count: 256)
-        var size = hardware.count
+        var size = hardware.count - 1
         guard sysctlbyname("hw.model", &hardware, &size, nil, 0) == 0,
               String(cString: hardware).hasPrefix("VirtualMac"), AXIsProcessTrusted(),
               CommandLine.arguments.count == 3,

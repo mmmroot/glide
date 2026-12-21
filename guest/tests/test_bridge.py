@@ -74,7 +74,8 @@ class Checks(unittest.TestCase):
                 client = socket.create_connection(("127.0.0.1", port), timeout=4)
                 self.addCleanup(client.close)
                 client.sendall(GOOD)
-                self.assertEqual(worker.stdout.readline(), b"GO1 example.org\n")
+                line = worker.stdout.readline()
+                self.assertEqual(line, b"GO1 example.org\n", (i, worker.poll(), server.poll()))
                 workers.append((worker, client))
             worker, client = workers.pop()
             worker.stdin.write(b"NO\n")
@@ -124,3 +125,40 @@ class HostTransport(unittest.TestCase):
                     self.assertEqual(receive.read(), payload)
                     thread.join(4)
                     self.assertFalse(thread.is_alive())
+
+    def test_server_first(self):
+        with patch("os.read", side_effect=[b"O", b"K\n", b"server-first"]) as read:
+            self.assertTrue(bridge.reply())
+            self.assertEqual([item.args[1] for item in read.call_args_list], [3, 2])
+            self.assertEqual(os.read(0, 12), b"server-first")
+
+    def test_per_client_abort(self):
+        for failure in [BrokenPipeError, ConnectionResetError, TimeoutError]:
+            with patch("bridge.serve", side_effect=failure):
+                bridge.guest()
+
+    def test_no(self):
+        from types import SimpleNamespace
+        for error in [ValueError, OSError]:
+            with patch("bridge.resolve", side_effect=error):
+                process = SimpleNamespace(stdout=io.BytesIO(b"GO1 example.org\n"), stdin=io.BytesIO())
+                bridge.broker(process, {"example.org"})
+                self.assertEqual(process.stdin.getvalue(), b"NO\n")
+
+    def test_idle_returns_without_background_readers(self):
+        left, right = socket.socketpair()
+        reader, sender = os.pipe()
+        receiver, writer = os.pipe()
+        with left, right, os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb") as dest:
+            try:
+                bridge.tunnel(left, source, dest, idle=0.01)
+                os.write(sender, b"x")
+                self.assertEqual(os.read(reader, 1), b"x")
+            finally:
+                os.close(receiver)
+                os.close(sender)
+
+    def test_forbidden_headers(self):
+        for header in [b"Upgrade", b"Authorization", b"Proxy-Authorization", b"Cookie", b"Tab\t"]:
+            with self.assertRaises(ValueError):
+                bridge.parse(GOOD.replace(b"Host", header + b": value\r\nHost"))

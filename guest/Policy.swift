@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct Target {
@@ -26,13 +27,19 @@ struct Evidence {
     var tabs = 0
     var blocked = false
 
-    mutating func inspect(_ role: String, _ subrole: String?) -> Bool {
+    mutating func heading(_ labels: [String]) {
+        let values = Set(labels.filter { !$0.isEmpty })
+        if values.count > 1 { blocked = true }
+        if values.count == 1, let value = values.first { headings.append(value) }
+    }
+
+    mutating func inspect(_ role: String, _ subrole: String?, insidePage: Bool = false) -> Bool {
         if ["AXSheet", "AXDialog", "AXPopover", "AXMenu", "AXDrawer", "AXAlert"].contains(role)
             || ["AXDialog", "AXSystemDialog", "AXSecureTextField", "AXApplicationAlert",
                 "AXApplicationDialog", "AXStandardWindowModal"].contains(subrole ?? "") {
             blocked = true
         }
-        if role == "AXRadioButton" && subrole == "AXTabButton" { tabs += 1 }
+        if !insidePage && role == "AXRadioButton" && subrole == "AXTabButton" { tabs += 1 }
         return !blocked && !["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
     }
 
@@ -40,4 +47,8 @@ struct Evidence {
         !blocked && tabs == 1 && documents == [target.url] && pages == [target.url]
             && headings.filter { $0 == target.heading }.count == 1
     }
+}
+
+func unobstructed(_ frame: CGRect, candidate: CGRect, above: [CGRect]) -> Bool {
+    !frame.isEmpty && frame == candidate && !above.contains { $0.intersects(frame) }
 }

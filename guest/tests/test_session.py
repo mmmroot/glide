@@ -58,3 +58,106 @@ class Controls(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.stage(guest, Path("/unused"))
         self.assertEqual(guest.call_count, 2)
+
+    def test_observer_status(self):
+        for code, result in [(2, b"MISMATCH\n"), (1, b"bad"), (1, b"MISMATCH\n")]:
+            command = Mock(side_effect=subprocess.CalledProcessError(code, "test", output=result))
+            expected = session.Mismatch if code == 1 and result.startswith(b"MISMATCH") else subprocess.CalledProcessError
+            with self.assertRaises(expected):
+                session.observe(command, "url", "heading")
+        with self.assertRaises(ValueError):
+            session.observe(Mock(return_value=b"VIEWED\nextra"), "url", "heading")
+
+    @patch.dict("os.environ", {"TART_HOME": "/unused"})
+    @patch("session.signal.signal")
+    @patch("session.time.sleep")
+    @patch("session.threading.Thread")
+    @patch("session.subprocess.Popen")
+    @patch("session.run", return_value=b"")
+    def test_stuck_vm(self, run, popen, *_):
+        proc = popen.return_value
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("tart", 15), 0]
+        with session.machine("tart", "unique"):
+            pass
+        proc.kill.assert_called_once()
+        self.assertEqual(run.call_args.args, ("tart", "delete", "unique"))
+
+    @patch("session.os.killpg")
+    @patch("session.select.select", return_value=([1], [], []))
+    @patch("session.subprocess.Popen")
+    def test_proxy_refuses_missing_controls(self, popen, _, kill):
+        proc = popen.return_value
+        proc.stdout.readline.return_value = b"READY\n"
+        with self.assertRaises(ValueError):
+            with session.bridge("tart", Mock(return_value=b""), {"example.org"}):
+                self.fail("missing controls")
+        kill.assert_any_call(proc.pid, signal.SIGTERM)
+
+    def test_shared_disk_stops_before_staging(self):
+        guest = Mock(side_effect=[b"VirtualMac2,1", bytes(range(256))*64, b"virtiofs"])
+        with self.assertRaises(ValueError):
+            session.stage(guest, Path("/unused"))
+
+    @patch("probe.socket.socket")
+    @patch("probe.subprocess.run")
+    def test_routes(self, run, factory):
+        import errno
+        import probe
+        run.return_value = Mock(stdout=b"", stderr=b"not in table")
+        sock = factory.return_value.__enter__.return_value
+        sock.connect.side_effect = OSError(errno.ENETUNREACH, "no route")
+        probe.isolation()
+        self.assertEqual(sock.connect.call_count, 4)
+        sock.connect.side_effect = None
+        with self.assertRaises(ValueError):
+            probe.isolation()
+        run.return_value = Mock(stdout=b"route", stderr=b"")
+        with self.assertRaises(ValueError):
+            probe.isolation()
+
+    @patch("probe.socket.create_connection")
+    def test_negative_control(self, connect):
+        import probe
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.return_value = b"HTTP/1.1 403 Forbidden"
+        probe.negative()
+        self.assertEqual(sock.sendall.call_count, 3)
+        sock.recv.return_value = b"HTTP/1.1 200 OK"
+        with self.assertRaises(ValueError):
+            probe.negative()
+
+    @patch("session.run")
+    @patch("sys.argv", ["session", "https://example.org/", "Example"])
+    @patch.dict("os.environ", {"T": "/unused/tart", "TART_HOME": "relative"})
+    def test_version_and_private_home(self, run):
+        for output in [b"2.43.0", b"0.0.0"]:
+            run.return_value = output
+            with self.assertRaises(ValueError):
+                session.main()
+        self.assertEqual(run.call_count, 2)
+
+    @patch("sys.argv", ["session", "https://example.org/", "Example", "--login-host", "extra.org"])
+    def test_no_implicit_login_hosts(self):
+        with self.assertRaises(ValueError):
+            session.main()
+
+    def test_staging(self):
+        import tempfile
+        import hashlib
+        with tempfile.TemporaryDirectory() as root:
+            tmp = Path(root)
+            binary = tmp / "observe"
+            binary.symlink_to(session.HERE / "bridge.py")
+            initial = [b"VirtualMac2,1", bytes(range(256))*64, b""]
+            with self.assertRaises(ValueError):
+                session.stage(Mock(side_effect=initial), tmp)
+            binary.unlink()
+            binary.write_bytes(b"example")
+            replies = initial + [b""] + [hashlib.sha256(p.read_bytes()).hexdigest().encode()
+                                           for p in [session.HERE/"bridge.py", session.HERE/"probe.py", binary]]
+            for results, error in [(initial + [b"", b"wrong"], ValueError),
+                                   (replies + [subprocess.CalledProcessError(1, "codesign")], subprocess.CalledProcessError),
+                                   (replies + [b"", b"SAFE\n", b"", b"Enabled: No"], ValueError)]:
+                with self.assertRaises(error):
+                    session.stage(Mock(side_effect=results), tmp)

@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import signal
+import select
 import socket
 import subprocess
 import sys
@@ -60,41 +61,51 @@ def resolve(name, allowed):
     return addresses[0][4][0]
 
 
-def pump(source, destination):
-    while True:
-        data = os.read(source, CHUNK)
-        if not data:
+def tunnel(conn, reader, writer, idle=90):
+    # One owner for both directions. Never return while a background reader
+    # could still use a closed (and potentially recycled) file descriptor.
+    net, source, dest = conn.fileno(), reader.fileno(), writer.fileno()
+    for fd in (net, source, dest):
+        os.set_blocking(fd, False)
+    pending = {source: b"", net: b""}
+    outputs = {source: net, net: dest}
+    deadline = time.monotonic() + 280
+    while pending:
+        timeout = min(idle, deadline - time.monotonic())
+        if timeout <= 0:
             return
-        view = memoryview(data)
-        while view:
-            written = os.write(destination, view)
-            require(written > 0)
-            view = view[written:]
+        reads = [fd for fd, data in pending.items() if not data]
+        writes = [outputs[fd] for fd, data in pending.items() if data]
+        ready, writable, _ = select.select(reads, writes, [], timeout)
+        if not ready and not writable:
+            return
+        for fd in list(pending):
+            try:
+                if fd in ready:
+                    pending[fd] = os.read(fd, CHUNK)
+                    if not pending[fd]:
+                        del pending[fd]
+                        if fd == source:
+                            conn.shutdown(socket.SHUT_WR)
+                        else:
+                            writer.close()
+                elif outputs[fd] in writable:
+                    sent = os.write(outputs[fd], pending[fd])
+                    require(sent > 0)
+                    pending[fd] = pending[fd][sent:]
+            except BlockingIOError:
+                continue
 
 
-def tunnel(conn, reader, writer):
-    # Each worker has exactly one socket and one pipe pair. Closing the write
-    # direction propagates EOF without discarding the outstanding response.
-    conn.setblocking(True)
-
-    def downstream():
-        try:
-            pump(reader.fileno(), conn.fileno())
-            conn.shutdown(socket.SHUT_WR)
-        except OSError:
-            with contextlib.suppress(OSError):
-                conn.shutdown(socket.SHUT_RDWR)
-
-    thread = threading.Thread(target=downstream, daemon=True)
-    thread.start()
-    try:
-        pump(conn.fileno(), writer.fileno())
-    finally:
-        writer.close()
-        thread.join(3)
-        if thread.is_alive():
-            with contextlib.suppress(OSError):
-                conn.shutdown(socket.SHUT_RDWR)
+def reply():
+    # Do not read ahead into the first TLS record.
+    data = b""
+    while len(data) < 3:
+        part = os.read(0, 3 - len(data))
+        if not part:
+            return False
+        data += part
+    return data == b"OK\n"
 
 
 def listener():
@@ -109,11 +120,31 @@ def listener():
         while True:
             with server.accept()[0] as client:
                 with pool.accept()[0] as worker:
-                    worker.sendmsg([b"G"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                                             array.array("i", [client.fileno()]))])
+                    # Darwin can tear down an in-flight TCP socket if the last
+                    # sender fd closes before the receiver installs its copy.
+                    worker.settimeout(3)
+                    try:
+                        worker.sendmsg([b"G"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                                 array.array("i", [client.fileno()]))])
+                        if worker.recv(1) != b"A":
+                            continue
+                    except (TimeoutError, ConnectionError):
+                        continue
 
 
 def guest():
+    def expired(*_):
+        raise TimeoutError
+    signal.signal(signal.SIGALRM, expired)
+    try:
+        serve()
+    except (ConnectionError, TimeoutError):
+        pass
+    finally:
+        signal.alarm(0)
+
+
+def serve():
     with socket.socket(socket.AF_UNIX) as pool:
         pool.connect(SOCKET)
         marker, control, flags, _ = pool.recvmsg(1, socket.CMSG_SPACE(4))
@@ -121,13 +152,18 @@ def guest():
         level, kind, data = control[0]
         require((level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS) and len(data) == 4)
         fd = array.array("i", data)[0]
+        pool.sendall(b"A")
     with socket.socket(fileno=fd) as client:
         signal.alarm(5)
         header = b""
         while b"\r\n\r\n" not in header:
             block = client.recv(8193 - len(header))
-            require(block)
+            if not block:
+                return
             header += block
+            if len(header) > 8192:
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
         try:
             name = parse(header)
         except ValueError:
@@ -135,11 +171,11 @@ def guest():
             return
         os.write(1, b"GO1 " + name.encode("ascii") + b"\n")
         signal.alarm(12)
-        if sys.stdin.buffer.readline(4) != b"OK\n":
+        if not reply():
             client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             return
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        signal.alarm(90)
+        signal.alarm(285)
         tunnel(client, sys.stdin.buffer, sys.stdout.buffer)
 
 
@@ -169,7 +205,8 @@ def execute(tart, role):
 
 def stop(process):
     if process.poll() is None:
-        process.terminate()
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -182,8 +219,14 @@ def stop(process):
 def host(tart, allowed):
     require(allowed and all(domain(name) for name in allowed))
     done = threading.Event()
+    stopping = False
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: done.set())
+        signal.signal(sig, request_stop)
     server = execute(tart, "listen")
     active = set()
     lock = threading.Lock()
@@ -196,7 +239,10 @@ def host(tart, allowed):
             with lock:
                 active.add(child)
             try:
-                broker(child, allowed)
+                try:
+                    broker(child, allowed)
+                except (ConnectionError, TimeoutError):
+                    continue
                 if child.wait(timeout=6) != 0:
                     done.set()
             except Exception:
@@ -213,14 +259,15 @@ def host(tart, allowed):
             thread.start()
         print("READY", flush=True)
         end = time.monotonic() + 300
-        while not done.wait(1) and time.monotonic() < end:
+        while not stopping and not done.wait(1) and time.monotonic() < end:
             require(server.poll() is None and any(t.is_alive() for t in workers))
     finally:
         done.set()
         stop(server)
         with lock:
             for process in active:
-                process.terminate()
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
         for thread in locals().get("workers", []):
             if thread.is_alive():
                 thread.join(1)

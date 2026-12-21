@@ -79,16 +79,37 @@ def machine(tart, name):
     finally:
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
-        if process is not None and process.poll() is None:
-            with contextlib.suppress(subprocess.SubprocessError):
-                run(tart, "stop", name, "--timeout", "5", timeout=15)
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=15)
-        if cloned:
-            run(tart, "delete", name)
-            require(not (Path(os.environ["TART_HOME"]) / "vms" / name).exists())
-            print("REMOVED", flush=True)
+        try:
+            if process is not None and process.poll() is None:
+                with contextlib.suppress(subprocess.SubprocessError):
+                    run(tart, "stop", name, "--timeout", "5", timeout=15)
+                if process.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.terminate()
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+        finally:
+            if cloned:
+                run(tart, "delete", name)
+                require(not (Path(os.environ["TART_HOME"]) / "vms" / name).exists())
+                print("REMOVED", flush=True)
+
+
+class Mismatch(Exception):
+    pass
+
+
+def observe(guest, url, heading):
+    try:
+        result = guest("trial/observe", url, heading, timeout=35)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1 and error.stdout == b"MISMATCH\n":
+            raise Mismatch from None
+        raise
+    require(result == b"VIEWED\n")
 
 
 def stage(guest, tmp):
@@ -186,8 +207,7 @@ def main():
                 print("OBSERVING", flush=True)
                 time.sleep(8)
                 require(guest("/usr/bin/python3", "-B", "trial/probe.py") == b"SAFE\n")
-                result = guest("trial/observe", args.url, args.heading, timeout=35)
-                require(result == b"VIEWED\n")
+                observe(guest, args.url, args.heading)
     print("VIEWED")
 
 
@@ -195,7 +215,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        if isinstance(error, subprocess.CalledProcessError) and error.stdout == b"MISMATCH\n":
+        if isinstance(error, Mismatch):
             print("MISMATCH")
             sys.exit(1)
         print("BLOCKED")

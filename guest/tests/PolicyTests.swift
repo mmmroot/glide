@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 @main
@@ -32,6 +33,32 @@ enum PolicyTests {
         precondition(!evidence.inspect("AXTextField", nil))
         precondition(evidence.inspect("AXRadioButton", "AXTabButton"))
         precondition(!evidence.matches(target))
+        var one = Evidence(documents: [url], pages: [url], tabs: 1)
+        one.heading(["", target.heading, target.heading])
+        precondition(one.inspect("AXRadioButton", "AXTabButton", insidePage: true))
+        precondition(one.matches(target))
+        for role in ["AXTextArea", "AXComboBox", "AXSearchField"] {
+            precondition(!one.inspect(role, nil) && one.matches(target))
+        }
+        for sub in ["AXSecureTextField", "AXDialog", "AXSystemDialog", "AXApplicationAlert",
+                    "AXApplicationDialog", "AXStandardWindowModal"] {
+            var issue = one
+            precondition(!issue.inspect("AXGroup", sub) && !issue.matches(target))
+        }
+        one.heading(["wrong", target.heading])
+        precondition(!one.matches(target))
+        precondition(!one.inspect("AXDrawer", nil))
+        let frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let other = frame.offsetBy(dx: 400, dy: 0)
+        precondition(unobstructed(frame, candidate: frame, above: [other]))
+        precondition(!unobstructed(frame, candidate: other, above: []))
+        precondition(!unobstructed(frame, candidate: frame, above: [frame]))
+        precondition(Target(url, String(repeating: "é", count: 81)) == nil)
+        precondition(Target(url, "X\n") == nil)
+        for host in ["a-.org", "example.123", String(repeating: "a", count: 64) + ".org",
+                     String(repeating: "a.", count: 130) + "org"] {
+            precondition(Target("https://\(host)/", "Test") == nil)
+        }
         print("Observation policy passed")
     }
 }
