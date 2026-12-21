@@ -3,6 +3,7 @@ import Foundation
 import Security
 
 enum Outcome: String, Error {
+    case notFound = "NOT_FOUND"
     case arguments = "INVALID_REQUEST"
     case permission = "ACCESSIBILITY_UNAVAILABLE"
     case changed = "CHROME_RELAUNCH_REQUIRED"
@@ -124,4 +125,88 @@ struct ProcessIdentity: Equatable {
     func accepts(_ candidate: ProcessIdentity, sameInstance: Bool, terminated: Bool) -> Bool {
         sameInstance && !terminated && self == candidate
     }
+}
+
+enum Command {
+    case findTwetris
+    case pickTwetris
+    case observe(Request)
+
+    init(_ args: [String]) throws {
+        if args == ["--find-twetris"] { self = .findTwetris }
+        else if args == ["--pick-twetris"] { self = .pickTwetris }
+        else { self = .observe(try Request(args)) }
+    }
+}
+
+enum WindowURL {
+    static let target = "https://twetch.com/g/twetris"
+
+    static func matches(_ value: CFTypeRef?) -> Bool? {
+        guard let value else { return nil }
+        let raw: String
+        switch CFGetTypeID(value) {
+        case CFStringGetTypeID(): raw = value as! String
+        case CFURLGetTypeID():
+            let url = value as! CFURL
+            guard CFURLGetBaseURL(url) == nil else { return nil }
+            raw = CFURLGetString(url) as String
+        default: return nil
+        }
+        guard !raw.isEmpty else { return nil }
+        return raw.utf8.elementsEqual(target.utf8)
+    }
+}
+
+struct WindowMatch<Handle: Hashable>: Equatable {
+    var windows = Set<Handle>()
+    var targets = [Handle]()
+    var partial = false
+    var focused: Handle?
+    var front: pid_t
+    var chrome: pid_t
+
+    mutating func record(_ window: Handle, matches: Bool?) throws {
+        guard windows.count < 32, windows.insert(window).inserted else { throw Outcome.incomplete }
+        if matches == true { targets.append(window) }
+        if matches == nil { partial = true }
+    }
+
+    func pick(after initial: Self) throws -> Handle {
+        guard self == initial else { throw Outcome.focus }
+        if front == chrome {
+            guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
+        }
+        guard let match = targets.first(where: { front != chrome || $0 != focused }) else {
+            throw partial ? Outcome.incomplete : Outcome.notFound
+        }
+        return match
+    }
+
+    func multipleSummary(after initial: Self) -> String? {
+        guard self == initial, targets.count > 1, targets.count <= 32 else { return nil }
+        let foreground: Int
+        if front == chrome {
+            guard let focused, windows.contains(focused) else { return nil }
+            foreground = targets.contains(focused) ? 1 : 0
+        } else { foreground = 0 }
+        return "BACKGROUND_MATCHES=\(targets.count - foreground) FOREGROUND_MATCHES=\(foreground)" +
+            (partial ? " PARTIAL" : "")
+    }
+
+    func result(after initial: Self) throws -> String {
+        guard self == initial else { throw Outcome.focus }
+        guard targets.count < 2 else { throw Outcome.ambiguous }
+        guard !partial else { throw Outcome.incomplete }
+        if front == chrome {
+            guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
+        }
+        guard let target = targets.first else { throw Outcome.notFound }
+        if front != chrome { return "FOUND_BACKGROUND" }
+        return target == focused ? "FOUND_FOREGROUND" : "FOUND_BACKGROUND"
+    }
+}
+
+func requireOwner(_ status: AXError, owner: pid_t, expected: pid_t) throws {
+    guard status == .success, owner > 0, owner == expected else { throw Outcome.identity }
 }

@@ -24,3 +24,13 @@ A nonzero result is inconclusive. CHROME_RELAUNCH_REQUIRED means macOS reports a
 This is a separate Swift entry point in the Glide fork. It uses the bounded accessibility traversal pattern of Glide's PerceptionAXReader and PerceptionAXSupport. It omits the normal AX preparation writes and stops at each web root. It avoids linking the desktop app, FluidAudio, model clients, screen capture and the action executor. The original app and package manifests are unchanged.
 
 For multi-profile windows the optional label is limited to 80 UTF-8 bytes, letters, decimal digits, ASCII spaces and `_ - .`. Labels containing separate combining marks, emoji or unsupported punctuation can give WINDOW_MISMATCH. This conservative check can reject legitimate names and never changes the user's profile.
+
+## Passive Twetris window lookup
+
+Run `build/glide-chrome --find-twetris` alone. This route never activates Chrome or switches tabs. It compares only the exact UTF-8 URL `https://twetch.com/g/twetris` against AXDocument on the signed Chrome process's standard top-level windows. It inspects at most 32 window records and never reads titles, tab lists, web roots or contents. No addresses leave the process. Two observations must agree.
+
+FOUND_BACKGROUND and FOUND_FOREGROUND exit 0 for a stable unique match among reported windows. NOT_FOUND applies only to exposed window documents. Chrome may omit inactive tabs, minimized windows and other Spaces. Multiple stable matches can report bounded counts of matching background and foreground windows (PARTIAL indicates missing metadata), then return AMBIGUOUS, unreadable records block confirmation, and focus changes interrupt the check. Nonzero exit (including a silent watchdog timeout) never proves a match. This metadata cannot establish sign-in, rendering, payment status or gameplay.
+
+When the user explicitly allows choosing any matching background document, use `--pick-twetris` alone. It picks the first confirmed background match in the order returned by Chrome, requires the same matching handles in the same order twice, and rechecks ownership and the URL. PICKED_BACKGROUND is a read-only choice for this invocation. PARTIAL means other documents were unreadable. This does not select a tab in the Chrome UI, persist a handle, change focus or permit game actions. The next invocation must revalidate the current windows.
+
+Both modes treat reordered matching handles as FOCUS_CHANGED. In pick mode NOT_FOUND means no exposed background match, including a foreground-only result. Missing metadata with no verified background match gives INCOMPLETE.
