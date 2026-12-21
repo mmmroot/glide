@@ -61,7 +61,7 @@ class Controls(unittest.TestCase):
 
     @patch("builtins.print")
     def test_only_fixed_observer_diagnostics(self, output):
-        for raw in [b"BLOCKED private\n", b"BLOCKED L2\nprivate", b"BLOCKED L42\n"]:
+        for raw in [b"BLOCKED L12345\n", b"BLOCKED private\n", b"BLOCKED L2\nprivate", b"BLOCKED L42\n"]:
             command = Mock(side_effect=subprocess.CalledProcessError(2, "test", output=raw))
             with self.assertRaises(subprocess.CalledProcessError):
                 session.observe(command, "url", "heading")
@@ -86,6 +86,7 @@ class Controls(unittest.TestCase):
         proc = popen.return_value
         proc.poll.return_value = None
         proc.wait.side_effect = [subprocess.TimeoutExpired("tart", 15), 0]
+        proc.kill.side_effect = ProcessLookupError
         with session.machine("tart", "unique"):
             pass
         proc.kill.assert_called_once()
@@ -169,3 +170,11 @@ class Controls(unittest.TestCase):
                                    (replies + [b"", b"SAFE\n", b"", b"Enabled: No"], ValueError)]:
                 with self.assertRaises(error):
                     session.stage(Mock(side_effect=results), tmp)
+
+    @patch("builtins.print")
+    def test_alert_status(self, output):
+        for reason in ["ALERT", "PREFLIGHT"]:
+            command = Mock(side_effect=subprocess.CalledProcessError(2, "test", output=f"BLOCKED {reason}\n".encode()))
+            with self.assertRaises(subprocess.CalledProcessError):
+                session.observe(command, "url", "heading")
+            output.assert_called_with("BLOCKED " + reason, flush=True)

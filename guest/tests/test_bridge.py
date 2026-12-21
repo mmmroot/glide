@@ -220,3 +220,28 @@ class HostTransport(unittest.TestCase):
         with os.fdopen(rd, "rb") as stream, os.fdopen(wr, "wb", 0) as source:
             source.write(b"READY\n")
             self.assertTrue(bridge.ready(stream, lambda: False))
+
+    @patch("os.close")
+    @patch("socket.socket")
+    def test_ack_failure_closes_fd(self, factory, close):
+        import array
+        pool = factory.return_value.__enter__.return_value
+        pool.recvmsg.return_value = (b"G", [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                               array.array("i", [555]).tobytes())], 0, None)
+        pool.sendall.side_effect = BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            bridge.serve()
+        close.assert_called_once_with(555)
+
+    @patch("select.select", return_value=([1], [], []))
+    @patch("os.read")
+    def test_ready_contract(self, read, _):
+        from unittest.mock import Mock
+        stream = Mock()
+        read.side_effect = [b"RE", b"ADY\n", b"broken", b""]
+        self.assertTrue(bridge.ready(stream, lambda: False))
+        self.assertFalse(bridge.ready(stream, lambda: False))
+        with self.assertRaises(ValueError):
+            bridge.ready(stream, lambda: False)
+        with patch("time.monotonic", side_effect=[0, 13]):
+            self.assertFalse(bridge.ready(stream, lambda: False))

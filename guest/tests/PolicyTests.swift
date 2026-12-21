@@ -69,6 +69,14 @@ enum PolicyTests {
         precondition(isEmptyContainer("AXGroup", "AXHostingView"))
         precondition(!isEmptyContainer("AXGroup", "AXNotificationCenterAlert"))
         precondition(!isEmptyContainer("AXButton", nil))
+        precondition(isDesktopWidget(frame, [frame]))
+        precondition(!isDesktopWidget(frame, [other]))
+        precondition(!isDesktopWidget(frame, [frame, frame]))
+        precondition(supportedHeadingChildren(count: 0, role: nil, text: nil))
+        precondition(supportedHeadingChildren(count: 1, role: "AXStaticText", text: "A"))
+        precondition(!supportedHeadingChildren(count: 2, role: "AXStaticText", text: "A"))
+        precondition(!supportedHeadingChildren(count: 1, role: "AXGroup", text: "A"))
+        precondition(!supportedHeadingChildren(count: 1, role: "AXStaticText", text: nil))
         print("Observation policy passed")
     }
 }

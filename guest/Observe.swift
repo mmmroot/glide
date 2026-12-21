@@ -44,34 +44,49 @@ private func safari() throws -> pid_t {
     guard apps.count == 1, let app = apps.first, !app.isHidden, !app.isTerminated,
           app.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier,
           let path = app.bundleURL?.resolvingSymlinksInPath().path,
-          ["/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", "/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app",
-           "/System/Cryptexes/App/Applications/Safari.app"].contains(path) else { throw Stop(line: #line) }
-    var code: SecCode?
-    var requirement: SecRequirement?
-    let flags = SecCSFlags()
-    try check(SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: app.processIdentifier] as CFDictionary,
-                                              flags, &code) == errSecSuccess)
-    try check(SecRequirementCreateWithString("anchor apple and identifier \"com.apple.Safari\"" as CFString,
-                                              flags, &requirement) == errSecSuccess)
-    guard let code, let requirement else { throw Stop(line: #line) }
-    try check(SecCodeCheckValidity(code, flags, requirement) == errSecSuccess)
+          isSafariPath(path) else { throw Stop(line: #line) }
+    try verifyApple(app.processIdentifier, "com.apple.Safari")
     return app.processIdentifier
 }
 
-private func checkSystemPlane(_ service: AXUIElement, _ identifier: String) throws {
+private func verifyApple(_ pid: pid_t, _ identifier: String) throws {
+    var code: SecCode?
+    var requirement: SecRequirement?
+    let flags = SecCSFlags()
+    try check(SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary,
+                                              flags, &code) == errSecSuccess)
+    try check(SecRequirementCreateWithString("anchor apple and identifier \"\(identifier)\"" as CFString,
+                                              flags, &requirement) == errSecSuccess)
+    guard let code, let requirement else { throw Stop(line: #line) }
+    try check(SecCodeCheckValidity(code, flags, requirement) == errSecSuccess)
+}
+
+private func emptyAttributes(_ node: AXUIElement) throws {
+    for key in ["AXTitle", "AXDescription", "AXValue"] {
+        if let value = try attribute(node, key) { try check(value as? String == "") }
+    }
+}
+
+private func checkSystemPlane(_ service: AXUIElement, _ identifier: String, _ background: [CGRect]) throws {
+    try check(AXUIElementSetMessagingTimeout(service, 1) == .success)
     let windows = try children(service, "AXWindows")
     if identifier == "com.apple.dock" {
         try check(windows.isEmpty)
         return
     }
     // Notification Center also owns desktop widgets. Inspect the system dialog
-    // by role only. Never read the notification contents or dismiss an alert.
+    // for alerts before inspecting container emptiness. Never dismiss an alert.
     try check(windows.count <= 16)
     var budget = 100
     for window in windows {
         let subrole = try attribute(window, "AXSubrole") as? String
-        if subrole == "AXUnknown" { continue }
+        if subrole == "AXNotificationCenterAlert" { throw Interruption.alert }
+        if subrole == "AXUnknown" {
+            try check(try isDesktopWidget(boundsOf(window), background))
+            continue
+        }
         try check(subrole == "AXSystemDialog")
+        try emptyAttributes(window)
         var remaining = try children(window)
         while let item = remaining.popLast() {
             budget -= 1
@@ -80,12 +95,13 @@ private func checkSystemPlane(_ service: AXUIElement, _ identifier: String) thro
             let sub = try attribute(item, "AXSubrole") as? String
             if sub == "AXNotificationCenterAlert" { throw Interruption.alert }
             try check(isEmptyContainer(role, sub))
+            try emptyAttributes(item)
             remaining += try children(item)
         }
     }
 }
 
-private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
+private func boundsOf(_ window: AXUIElement) throws -> CGRect {
     var point = CGPoint.zero
     var size = CGSize.zero
     guard let position = try attribute(window, "AXPosition"),
@@ -93,8 +109,12 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
           CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID(),
           AXValueGetValue(position as! AXValue, .cgPoint, &point),
           AXValueGetValue(dimensions as! AXValue, .cgSize, &size) else { throw Stop(line: #line) }
-    let frame = CGRect(origin: point, size: size)
-    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+    return CGRect(origin: point, size: size)
+}
+
+private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
+    let frame = try boundsOf(window)
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly],
                                                   kCGNullWindowID) as? [[String: Any]] else { throw Stop(line: #line) }
     var above = [CGRect]()
     for row in windows {
@@ -107,11 +127,19 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
             return
         }
         if let system = NSRunningApplication(processIdentifier: owner),
-           let identifier = system.bundleIdentifier, let path = system.bundleURL?.path,
-           path.hasPrefix("/System/Library/CoreServices/"),
+           let identifier = system.bundleIdentifier, !system.isTerminated,
+           let path = system.bundleURL?.resolvingSymlinksInPath().path,
            isSystemPlane(identifier, layer, rect, CGDisplayBounds(CGMainDisplayID())) {
-            let service = AXUIElementCreateApplication(owner)
-            try checkSystemPlane(service, identifier)
+            let app = identifier == "com.apple.dock" ? "Dock" : "NotificationCenter"
+            try check(path == "/System/Library/CoreServices/\(app).app")
+            try verifyApple(owner, identifier)
+            let background = windows.compactMap { info -> CGRect? in
+                guard info[kCGWindowOwnerPID as String] as? pid_t == owner,
+                      let level = info[kCGWindowLayer as String] as? Int, level < 0,
+                      let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+                return CGRect(dictionaryRepresentation: bounds)
+            }
+            try checkSystemPlane(AXUIElementCreateApplication(owner), identifier, background)
             continue
         }
         if layer >= 0 && rect.width > 1 && rect.height > 1 { above.append(rect) }
@@ -159,11 +187,11 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
             for key in ["AXTitle", "AXDescription"] {
                 if let label = try attribute(node, key) as? String, !label.isEmpty { labels.insert(label) }
             }
-            if !items.isEmpty {
-                guard items.count == 1, try attribute(items[0], "AXRole") as? String == "AXStaticText",
-                      let text = try attribute(items[0], "AXValue") as? String else { throw Stop(line: #line) }
-                labels.insert(text)
-            }
+            let child = items.first
+            let childRole = try child.flatMap { try attribute($0, "AXRole") as? String }
+            let text = childRole == "AXStaticText" ? try child.flatMap { try attribute($0, "AXValue") as? String } : nil
+            try check(supportedHeadingChildren(count: items.count, role: childRole, text: text))
+            if let text { labels.insert(text) }
             result.heading(Array(labels))
         }
         try check(seen.count + stack.count + items.count <= 5000)

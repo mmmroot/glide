@@ -68,3 +68,11 @@ func isSafariPath(_ path: String) -> Bool {
      "/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app",
      "/System/Cryptexes/App/Applications/Safari.app"].contains(path)
 }
+
+func supportedHeadingChildren(count: Int, role: String?, text: String?) -> Bool {
+    count == 0 || (count == 1 && role == "AXStaticText" && text != nil)
+}
+
+func isDesktopWidget(_ frame: CGRect, _ background: [CGRect]) -> Bool {
+    !frame.isEmpty && background.filter { $0 == frame }.count == 1
+}
