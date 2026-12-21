@@ -66,11 +66,13 @@ final class World {
     }
 }
 
-func reply(_ value: NSAppleEventDescriptor?, error: Int32? = nil) -> NSAppleEventDescriptor {
-    let event = ChromeEvent.get(.null(), pid: 1)
-    event.setParam(value ?? .null(), forKeyword: ChromeEvent.code("----"))
-    if value == nil { event.setParam(.null(), forKeyword: ChromeEvent.code("----")) }
-    if let error { event.setParam(NSAppleEventDescriptor(int32: error), forKeyword: ChromeEvent.code("errn")) }
+func reply(_ value: NSAppleEventDescriptor?, error: NSAppleEventDescriptor? = nil) -> NSAppleEventDescriptor {
+    let code = ChromeEvent.code
+    let event = NSAppleEventDescriptor(eventClass: code("aevt"), eventID: code("ansr"), targetDescriptor: nil,
+                                       returnID: AEReturnID(kAutoGenerateReturnID),
+                                       transactionID: AETransactionID(kAnyTransactionID))
+    if let value { event.setParam(value, forKeyword: code("----")) }
+    if let error { event.setParam(error, forKeyword: code("errn")) }
     return event
 }
 
@@ -154,16 +156,23 @@ func tabChecks() throws {
     let many = list((1...257).map { text(String($0)) })
     for invalid in [reply(text("7")), reply(list([text("07")])), reply(list([text("x")])), reply(list([.init(int32: 7)])),
                     reply(list([.init(boolean: true)])), reply(list([text("1234567890123456789")])), reply(many),
-                    reply(list([text("7")]), error: -1700), reply(nil)] {
+                    reply(list([text("7")]), error: .init(int32: -1700)), reply(nil),
+                    reply(list([text("7")]), error: text("error")), reply(list([text("7")]), error: .null())] {
         rejects(.incomplete) { _ = try ChromeEvent.ids(invalid) }
     }
     for invalid in [reply(list([text("7")])), reply(list([])), reply(.init(int32: 7)), reply(.null()), reply(text("07")),
-                    reply(text("7"), error: -10000)] {
+                    reply(text("7"), error: .init(int32: -10000)), reply(nil), reply(text("7"), error: text("0"))] {
         rejects(.incomplete) { _ = try ChromeEvent.id(invalid) }
     }
     rejects(.incomplete) { _ = try ChromeEvent.text(reply(text(String(repeating: "a", count: 4097)))) }
-    rejects(.moved) { _ = try ChromeEvent.ids(reply(list([]), error: -1728)) }
-    rejects(.moved) { _ = try ChromeEvent.id(reply(text("7"), error: -1728)) }
+    rejects(.moved) { _ = try ChromeEvent.ids(reply(list([]), error: .init(int32: -1728))) }
+    rejects(.moved) { _ = try ChromeEvent.id(reply(text("7"), error: .init(int32: -1728))) }
+    expect(try ChromeEvent.ids(reply(list([text("7")]), error: .init(int32: 0))) == [7])
+    for denied in [-1743, -1744] as [Int32] {
+        rejects(.automation) { _ = try ChromeEvent.ids(reply(list([text("7")]), error: .init(int32: denied))) }
+        precondition(sendFailure(Int(denied)) == .automation)
+    }
+    rejects(.identity) { _ = try ChromeEvent.id(reply(text("7"), error: .init(int32: -600))) }
     precondition(sendFailure(-600) == .identity && sendFailure(-1728) == .moved && sendFailure(-1712) == .incomplete)
     try requireAutomation(noErr)
     rejects(.identity) { try requireAutomation(-600) }
