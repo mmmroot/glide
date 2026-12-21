@@ -119,32 +119,51 @@ enum Tests {
                       ProcessIdentity(pid: 45, launch: time, bundle: path.appendingPathComponent("other"))] {
             precondition(!pinned.accepts(other, sameInstance: true, terminated: false))
         }
-        let game = try Request(["--twetris-check"])
-        precondition(game.checkGame && !game.open && !game.activate)
-        precondition(game.url.absoluteString == "https://twetch.com/g/twetris")
-        for fields in [["--open", "--twetris-check"], ["--activate", "--twetris-check"],
-                       ["--twetris-check"] + args, ["--twetris-practice"]] {
-            rejects(.arguments) { _ = try Request(fields) }
+        guard case .findTwetris = try Command(["--find-twetris"]) else { fatalError() }
+        for bad in [["--find-twetris", "target"], ["--open", "--find-twetris"], ["--activate", "--find-twetris"]] {
+            rejects(.arguments) { _ = try Command(bad) }
         }
-        for role in ["AXTextField", "AXComboBox", "AXSearchField", "AXTextArea", "AXLink", "AXSecureTextField"] {
-            let source = try LabelSource.source(role: role, subrole: nil)
-            precondition(source == .skip)
+        let tw = WindowURL.target
+        precondition(WindowURL.matches(tw as CFString) == true)
+        precondition(WindowURL.matches(URL(string: tw)! as CFURL) == true)
+        precondition(WindowURL.matches(URL(string: "game", relativeTo: URL(string: tw))! as CFURL) == nil)
+        for wrong in [tw + "/", tw + "?x", tw + "#", tw.uppercased(), "https://twetch.com@other.org/g/twetris"] {
+            precondition(WindowURL.matches(wrong as CFString) == false)
         }
-        rejects(.embedded) { _ = try LabelSource.source(role: "AXWebArea", subrole: nil) }
-        rejects(.interrupted) { _ = try LabelSource.source(role: "AXSheet", subrole: nil) }
-        precondition(Clue.classify("free play").contains(.free))
-        precondition(Clue.classify("Free play for $1") == [.cost])
-        precondition(Clue.classify("practice mode") == [.practice])
-        precondition(Clue.classify("WIN $1") == [.cost, .reward])
-        precondition(Clue.classify("paid drop") == [.cost])
-        var signals = Signals()
-        signals.add("Wallet", inRegion: false)
-        precondition(signals.summary == "PAGE_SIGNALS_UNSCOPED WALLET PLAY_UNVERIFIED")
-        try signals.region()
-        rejects(.regions) { try signals.region() }
-        signals.add("practice", inRegion: true)
-        signals.add("Prize pool", inRegion: true)
-        precondition(signals.summary == "REGION_SIGNALS PRACTICE REWARD PLAY_UNVERIFIED")
+        precondition(WindowURL.matches(nil) == nil)
+        precondition(WindowURL.matches("" as CFString) == nil)
+        precondition(WindowURL.matches(NSNumber(value: 1)) == nil)
+        var hits = WindowMatch<Int>(front: 1, chrome: 2)
+        rejects(.notFound) { _ = try hits.result(after: hits) }
+        try hits.record(1, matches: true)
+        let background = try hits.result(after: hits)
+        precondition(background == "FOUND_BACKGROUND")
+        var active = hits
+        active.front = 2
+        rejects(.incomplete) { _ = try active.result(after: active) }
+        active.focused = 1
+        rejects(.focus) { _ = try active.result(after: hits) }
+        let foreground = try active.result(after: active)
+        precondition(foreground == "FOUND_FOREGROUND")
+        try active.record(2, matches: false)
+        active.focused = 2
+        let behind = try active.result(after: active)
+        precondition(behind == "FOUND_BACKGROUND")
+        rejects(.incomplete) { try hits.record(1, matches: true) }
+        try hits.record(2, matches: nil)
+        rejects(.incomplete) { _ = try hits.result(after: hits) }
+        try hits.record(3, matches: true)
+        rejects(.ambiguous) { _ = try hits.result(after: hits) }
+        precondition(hits.multipleSummary(after: hits) == "BACKGROUND_MATCHES=2 FOREGROUND_MATCHES=0 PARTIAL")
+        precondition(hits.multipleSummary(after: active) == nil)
+        var duplicate = WindowMatch<Int>(focused: 1, front: 1, chrome: 1)
+        try duplicate.record(1, matches: true)
+        try duplicate.record(2, matches: true)
+        precondition(duplicate.multipleSummary(after: duplicate) == "BACKGROUND_MATCHES=1 FOREGROUND_MATCHES=1")
+        duplicate.focused = nil
+        precondition(duplicate.multipleSummary(after: duplicate) == nil)
+        for id in 4...32 { try hits.record(id, matches: false) }
+        rejects(.incomplete) { try hits.record(33, matches: false) }
         print("Glide Chrome policy passed")
     }
 }

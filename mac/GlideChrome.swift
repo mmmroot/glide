@@ -98,57 +98,44 @@ private struct Chrome {
         try validate(front: false)
     }
 
-    func signals(_ page: Node, _ request: Request) throws -> Signals {
-        guard request.checkGame else { throw Outcome.arguments }
-        let viewport = try bounds(page)
-        guard !viewport.isEmpty else { throw Outcome.incomplete }
-        var evidence = Signals()
-        var seen = Set<Node>()
-        var stack = try children(page).map { ($0, 1, false) }
-        while let (item, depth, inRegion) = stack.popLast() {
-            guard depth <= 48, seen.count < 1600, seen.insert(item).inserted,
-                  let role = try read(item, "AXRole") as? String else { throw Outcome.incomplete }
-            if seen.count % 32 == 1 {
-                try validate()
-                guard try request.accepts(address(page, "AXURL")) else { throw Outcome.url }
-            }
-            let sub = try read(item, "AXSubrole") as? String
-            let source = try LabelSource.source(role: role, subrole: sub)
-            if source == .skip { continue }
-            var scoped = inRegion
-            if sub == "AXLandmarkMain" || (role == "AXGroup" && !inRegion) {
-                let name = try read(item, "AXDescription") as? String
-                if sub == "AXLandmarkMain" || name == "Twetris" {
-                    try evidence.region()
-                    scoped = true
+    // Top-level window metadata only. No activation or descendant traversal.
+    func locate(until deadline: TimeInterval) throws -> WindowMatch<Node> {
+        try validate(front: false)
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != pid || matches(front) else { throw Outcome.focus }
+        let app = AXUIElementCreateApplication(pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.4) == .success else { throw Outcome.incomplete }
+        var result = WindowMatch<Node>(front: front.processIdentifier, chrome: pid)
+        if result.front == pid { result.focused = try element(app, "AXFocusedWindow") }
+        let key = kAXWindowsAttribute as CFString
+        var count = 0
+        guard AXUIElementGetAttributeValueCount(app, key, &count) == .success, (0...32).contains(count)
+        else { throw Outcome.incomplete }
+        if count > 0 {
+            var list: CFArray?
+            guard AXUIElementCopyAttributeValues(app, key, 0, count + 1, &list) == .success,
+                  let list else { throw Outcome.incomplete }
+            for window in try checkedChildren(list, expected: count) {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(window, &owner) == .success, owner == pid else { throw Outcome.identity }
+                guard try read(window, "AXRole") as? String == "AXWindow",
+                      try read(window, "AXSubrole") as? String == "AXStandardWindow" else {
+                    try result.record(window, matches: nil)
+                    continue
                 }
-            }
-            if source == .descend {
-                let items = try children(item)
-                guard seen.count + stack.count + items.count <= 1600 else { throw Outcome.incomplete }
-                stack += items.map { ($0, depth + 1, scoped) }
-                continue
-            }
-            guard try read(item, "AXHidden") as? Bool != true,
-                  try viewport.intersects(bounds(item)) else { continue }
-            let keys = source == .text ? ["AXValue"] : ["AXTitle", "AXDescription"]
-            for key in keys {
-                if let label = try read(item, key) as? String, label.utf8.count <= 512 {
-                    evidence.add(label, inRegion: scoped)
-                }
+                try result.record(window, matches: WindowURL.matches(read(window, "AXDocument")))
             }
         }
-        return evidence
-    }
-
-    private func bounds(_ item: Node) throws -> CGRect {
-        var point = CGPoint.zero
-        var size = CGSize.zero
-        guard let pos = try read(item, "AXPosition"), let dim = try read(item, "AXSize"),
-              CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(dim) == AXValueGetTypeID(),
-              AXValueGetValue(pos as! AXValue, .cgPoint, &point),
-              AXValueGetValue(dim as! AXValue, .cgSize, &size) else { throw Outcome.incomplete }
-        return CGRect(origin: point, size: size)
+        var after = 0
+        guard AXUIElementGetAttributeValueCount(app, key, &after) == .success, count == after,
+              NSWorkspace.shared.frontmostApplication == front else { throw Outcome.focus }
+        if let focused = result.focused {
+            guard try CFEqual(element(app, "AXFocusedWindow"), focused) else { throw Outcome.focus }
+        }
+        try validate(front: false)
+        guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
+        return result
     }
 
     func snapshot(_ request: Request) throws -> (Node, Node) {
@@ -196,8 +183,18 @@ enum GlideChrome {
         signal(SIGALRM) { _ in _exit(2) }
         alarm(25)
         do {
-            let request = try Request(Array(CommandLine.arguments.dropFirst()))
+            let command = try Command(Array(CommandLine.arguments.dropFirst()))
             let chrome = try Chrome.running()
+            guard case let .observe(request) = command else {
+                let deadline = ProcessInfo.processInfo.systemUptime + 20
+                let first = try chrome.locate(until: deadline)
+                try await Task.sleep(nanoseconds: 350_000_000)
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
+                let second = try chrome.locate(until: deadline)
+                if let counts = second.multipleSummary(after: first) { print(counts) }
+                print(try second.result(after: first))
+                return
+            }
             if request.activate {
                 try chrome.validate(front: false)
                 try activateOnce(terminated: chrome.application.isTerminated) {
@@ -213,14 +210,7 @@ enum GlideChrome {
             try await Task.sleep(nanoseconds: 350_000_000)
             let second = try chrome.snapshot(request)
             guard CFEqual(first.0, second.0), CFEqual(first.1, second.1) else { throw Outcome.focus }
-            if request.checkGame {
-                let result = try chrome.signals(second.1, request)
-                let last = try chrome.snapshot(request)
-                guard CFEqual(second.0, last.0), CFEqual(second.1, last.1) else { throw Outcome.focus }
-                print(result.summary)
-            } else {
-                print("VIEWED")
-            }
+            print("VIEWED")
         } catch let reason as Outcome {
             print(reason.rawValue)
             exit(2)

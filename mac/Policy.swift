@@ -3,8 +3,7 @@ import Foundation
 import Security
 
 enum Outcome: String, Error {
-    case embedded = "EMBEDDED_CONTENT"
-    case regions = "MULTIPLE_REGIONS"
+    case notFound = "NOT_FOUND"
     case arguments = "INVALID_REQUEST"
     case permission = "ACCESSIBILITY_UNAVAILABLE"
     case changed = "CHROME_RELAUNCH_REQUIRED"
@@ -25,14 +24,11 @@ struct Request {
     let title: String
     let open: Bool
     let activate: Bool
-    let checkGame: Bool
 
     init(_ args: [String]) throws {
         open = args.first == "--open"
         activate = args.first == "--activate"
-        checkGame = args == ["--twetris-check"]
-        let fields = checkGame ? ["https://twetch.com/g/twetris", "--title", "G/twetris | Twetch"]
-                               : Array(args.dropFirst(open || activate ? 1 : 0))
+        let fields = Array(args.dropFirst(open || activate ? 1 : 0))
         guard fields.count == 3, fields[1] == "--title" else { throw Outcome.arguments }
         let raw = fields[0]
         let label = fields[2]
@@ -131,64 +127,67 @@ struct ProcessIdentity: Equatable {
     }
 }
 
-enum Clue: String, CaseIterable {
-    case practice = "PRACTICE"
-    case free = "FREE_PLAY"
-    case cost = "COST"
-    case reward = "REWARD"
-    case wallet = "WALLET"
+enum Command {
+    case findTwetris
+    case observe(Request)
 
-    static func classify(_ label: String) -> Set<Clue> {
-        var result = Set<Clue>()
-        let text = label.precomposedStringWithCompatibilityMapping.lowercased()
-        if ["practice", "practice mode", "play practice"].contains(text) { result.insert(.practice) }
-        if ["free play", "play free", "play for free"].contains(text) { result.insert(.free) }
-        if ["$", "¢", "sats", "bsv", "cost", "fee", "paid", "per drop", "buy ", "pay "].contains(where: text.contains) {
-            result.insert(.cost)
-        }
-        if ["win ", "winner", "prize", "payout", "jackpot", "pot ", "reward", "pool"].contains(where: text.contains) {
-            result.insert(.reward)
-        }
-        if ["wallet", "deposit", "balance"].contains(where: text.contains) { result.insert(.wallet) }
-        return result
+    init(_ args: [String]) throws {
+        if args == ["--find-twetris"] { self = .findTwetris }
+        else { self = .observe(try Request(args)) }
     }
 }
 
-enum LabelSource {
-    case skip, descend, name, text
+enum WindowURL {
+    static let target = "https://twetch.com/g/twetris"
 
-    static func source(role: String, subrole: String?) throws -> LabelSource {
-        guard try inspectChildren(role: role, subrole: subrole) else { throw Outcome.embedded }
-        if subrole == "AXSecureTextField" { return .skip }
-        switch role {
-        case "AXLink", "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField",
-             "AXSecureTextField", "AXImage", "AXMenuButton", "AXSlider": return .skip
-        case "AXStaticText": return .text
-        case "AXButton", "AXHeading": return .name
-        default: return .descend
+    static func matches(_ value: CFTypeRef?) -> Bool? {
+        guard let value else { return nil }
+        let raw: String
+        switch CFGetTypeID(value) {
+        case CFStringGetTypeID(): raw = value as! String
+        case CFURLGetTypeID():
+            let url = value as! CFURL
+            guard CFURLGetBaseURL(url) == nil else { return nil }
+            raw = CFURLGetString(url) as String
+        default: return nil
         }
+        guard !raw.isEmpty else { return nil }
+        return raw.utf8.elementsEqual(target.utf8)
     }
 }
 
-struct Signals: Equatable {
-    var regions = 0
-    var scoped = Set<Clue>()
-    var page = Set<Clue>()
+struct WindowMatch<Handle: Hashable>: Equatable {
+    var windows = Set<Handle>()
+    var targets = Set<Handle>()
+    var partial = false
+    var focused: Handle?
+    var front: pid_t
+    var chrome: pid_t
 
-    mutating func region() throws {
-        guard regions == 0 else { throw Outcome.regions }
-        regions += 1
+    mutating func record(_ window: Handle, matches: Bool?) throws {
+        guard windows.count < 32, windows.insert(window).inserted else { throw Outcome.incomplete }
+        if matches == true { targets.insert(window) }
+        if matches == nil { partial = true }
     }
 
-    mutating func add(_ label: String, inRegion: Bool) {
-        let clues = Clue.classify(label)
-        page.formUnion(clues)
-        if inRegion { scoped.formUnion(clues) }
+    func multipleSummary(after initial: Self) -> String? {
+        guard self == initial, targets.count > 1, targets.count <= 32 else { return nil }
+        let foreground: Int
+        if front == chrome {
+            guard let focused, windows.contains(focused) else { return nil }
+            foreground = targets.contains(focused) ? 1 : 0
+        } else { foreground = 0 }
+        return "BACKGROUND_MATCHES=\(targets.count - foreground) FOREGROUND_MATCHES=\(foreground)" +
+            (partial ? " PARTIAL" : "")
     }
 
-    var summary: String {
-        let hits = regions == 1 ? scoped : page
-        return ([regions == 1 ? "REGION_SIGNALS" : "PAGE_SIGNALS_UNSCOPED"] +
-                Clue.allCases.filter(hits.contains).map(\.rawValue) + ["PLAY_UNVERIFIED"]).joined(separator: " ")
+    func result(after initial: Self) throws -> String {
+        guard self == initial else { throw Outcome.focus }
+        guard targets.count < 2 else { throw Outcome.ambiguous }
+        guard !partial else { throw Outcome.incomplete }
+        guard let target = targets.first else { throw Outcome.notFound }
+        if front != chrome { return "FOUND_BACKGROUND" }
+        guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
+        return target == focused ? "FOUND_FOREGROUND" : "FOUND_BACKGROUND"
     }
 }
