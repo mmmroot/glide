@@ -178,7 +178,7 @@ struct WindowMatch<Handle: Hashable>: Equatable {
             guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
         }
         guard let match = targets.first(where: { front != chrome || $0 != focused }) else {
-            throw Outcome.incomplete
+            throw partial ? Outcome.incomplete : Outcome.notFound
         }
         return match
     }

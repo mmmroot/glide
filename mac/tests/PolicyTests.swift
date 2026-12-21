@@ -188,6 +188,20 @@ enum Tests {
         var reverse = duplicate
         reverse.targets.reverse()
         rejects(.focus) { _ = try reverse.pick(after: duplicate) }
+        rejects(.identity) { try requireOwner(.success, owner: 0, expected: 0) }
+        for args in [["--open", "--pick-twetris"], ["--activate", "--pick-twetris"], ["--pick-twetris", "target"]] {
+            rejects(.arguments) { _ = try Command(args) }
+        }
+        rejects(.notFound) { _ = try absent.pick(after: absent) }
+        absent.targets = [1]
+        rejects(.notFound) { _ = try absent.pick(after: absent) }
+        absent.partial = true
+        rejects(.incomplete) { _ = try absent.pick(after: absent) }
+        absent.focused = 99
+        rejects(.incomplete) { _ = try absent.pick(after: absent) }
+        duplicate.partial = true
+        let partialPick = try duplicate.pick(after: duplicate)
+        precondition(partialPick == 1)
         try requireOwner(.success, owner: 4, expected: 4)
         rejects(.identity) { try requireOwner(.success, owner: 3, expected: 4) }
         rejects(.identity) { try requireOwner(.cannotComplete, owner: 4, expected: 4) }

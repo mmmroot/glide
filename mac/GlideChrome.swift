@@ -111,9 +111,9 @@ private struct Chrome {
     }
 
     // Top-level window metadata only. No activation or descendant traversal.
-    func locate(until deadline: TimeInterval) throws -> WindowMatch<Node> {
+    func locate(front: NSRunningApplication, until deadline: TimeInterval) throws -> WindowMatch<Node> {
         try validate(front: false)
-        guard let front = NSWorkspace.shared.frontmostApplication,
+        guard NSWorkspace.shared.frontmostApplication == front, !front.isTerminated,
               front.processIdentifier != pid || matches(front) else { throw Outcome.focus }
         let app = AXUIElementCreateApplication(pid)
         guard AXUIElementSetMessagingTimeout(app, 0.6) == .success else { throw Outcome.incomplete }
@@ -200,21 +200,25 @@ enum GlideChrome {
             let deadline = ProcessInfo.processInfo.systemUptime + 18
             let chrome = try Chrome.running()
             guard case let .observe(request) = command else {
-                let first = try chrome.locate(until: deadline)
+                guard let front = NSWorkspace.shared.frontmostApplication else { throw Outcome.focus }
+                let first = try chrome.locate(front: front, until: deadline)
                 try await Task.sleep(nanoseconds: 350_000_000)
                 guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
-                let second = try chrome.locate(until: deadline)
+                let second = try chrome.locate(front: front, until: deadline)
                 if case .pickTwetris = command {
                     let target = try second.pick(after: first)
                     try chrome.verifyOwner(target)
+                    guard try read(target, "AXRole") as? String == "AXWindow",
+                          try read(target, "AXSubrole") as? String == "AXStandardWindow" else { throw Outcome.incomplete }
                     guard try WindowURL.matches(read(target, "AXDocument")) == true else { throw Outcome.url }
-                    try chrome.validate(front: false)
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == second.front,
-                          ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.focus }
                     if second.front == chrome.pid {
                         let focus = try chrome.ownedFocus(AXUIElementCreateApplication(chrome.pid))
-                        guard focus == second.focused, !CFEqual(focus, target) else { throw Outcome.focus }
+                        guard let expected = second.focused, CFEqual(focus, expected),
+                              !CFEqual(focus, target) else { throw Outcome.focus }
                     }
+                    try chrome.validate(front: second.front == chrome.pid)
+                    guard NSWorkspace.shared.frontmostApplication == front, !front.isTerminated else { throw Outcome.focus }
+                    guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
                     print(second.partial ? "PICKED_BACKGROUND PARTIAL" : "PICKED_BACKGROUND")
                     return
                 }
