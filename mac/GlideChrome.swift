@@ -51,8 +51,8 @@ private struct Chrome {
     let launch: Date
     let bundle: URL
 
-    static func running() throws -> Chrome {
-        guard AXIsProcessTrusted() else { throw Outcome.permission }
+    static func running(accessibility: Bool = true) throws -> Chrome {
+        guard !accessibility || AXIsProcessTrusted() else { throw Outcome.permission }
         let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
         guard candidates.count == 1, let app = candidates.first, !app.isTerminated,
               let launch = app.launchDate, let bundle = app.bundleURL?.resolvingSymlinksInPath(),
@@ -67,6 +67,45 @@ private struct Chrome {
               let code, let rule else { throw Outcome.identity }
         try requireSignature(SecCodeCheckValidity(code, flags, rule))
         return Chrome(application: app, pid: app.processIdentifier, launch: launch, bundle: bundle)
+    }
+
+    // The tabs route's identity stamp: the validated instance, plus consent that is checked and never requested.
+    static func scriptable() throws -> ProcessIdentity {
+        let chrome = try running(accessibility: false)
+        let target = NSAppleEventDescriptor(processIdentifier: chrome.pid)
+        try requireAutomation(withExtendedLifetime(target) {
+            guard let address = target.aeDesc else { return OSStatus(errAEEventNotPermitted) }
+            return AEDeterminePermissionToAutomateTarget(address, typeWildCard, typeWildCard, false)
+        })
+        return ProcessIdentity(pid: chrome.pid, launch: chrome.launch, bundle: chrome.bundle)
+    }
+
+    static func get(_ object: NSAppleEventDescriptor, from identity: ProcessIdentity,
+                    until deadline: TimeInterval) throws -> NSAppleEventDescriptor {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw Outcome.incomplete }
+        do {
+            return try ChromeEvent.get(object, pid: identity.pid)
+                .sendEvent(options: ChromeEvent.options, timeout: min(2, remaining))
+        } catch { throw sendFailure((error as NSError).code) }
+    }
+
+    static func tabs(at url: URL, until deadline: TimeInterval) throws -> (ProcessIdentity, [TabState]) {
+        try stableTabs(
+            stamp: scriptable,
+            windows: { try ChromeEvent.ids(get(ChromeEvent.windows(), from: $0, until: deadline)) },
+            matches: { chrome, window in
+                let found = try ChromeEvent.ids(get(ChromeEvent.candidates(window: window, url: url),
+                                                    from: chrome, until: deadline))
+                return try exactMatches(found, url: url) {
+                    try ChromeEvent.text(get(ChromeEvent.address(tab: $0, window: window), from: chrome, until: deadline))
+                }
+            },
+            selected: { try ChromeEvent.id(get(ChromeEvent.selected(window: $1), from: $0, until: deadline)) },
+            pause: {
+                guard ProcessInfo.processInfo.systemUptime + 0.35 < deadline else { throw Outcome.incomplete }
+                Thread.sleep(forTimeInterval: 0.35)
+            })
     }
 
     func matches(_ app: NSRunningApplication?) -> Bool {
@@ -143,7 +182,13 @@ enum GlideChrome {
         signal(SIGALRM) { _ in _exit(2) }
         alarm(25)
         do {
-            let request = try Request(Array(CommandLine.arguments.dropFirst()))
+            let command = try Command(Array(CommandLine.arguments.dropFirst()))
+            guard case let .observe(request) = command else {
+                let (chrome, tabs) = try Chrome.tabs(at: command.url, until: ProcessInfo.processInfo.systemUptime + 18)
+                if case let .tab(ref, _) = command { print(try heldReport(ref, chrome, tabs)) }
+                else { print(try tabsReport(chrome, tabs).joined(separator: "\n")) }
+                return
+            }
             let chrome = try Chrome.running()
             if request.activate {
                 try chrome.validate(front: false)
