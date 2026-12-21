@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+bash -n scripts/precheck.sh
+git diff --check HEAD
+[[ $(uname -sm) == 'Darwin arm64' ]] || { echo 'Requires Apple silicon macOS' >&2; exit 1; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+options=(-swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors)
+swiftc "${options[@]}" mac/Policy.swift mac/GlideChrome.swift -o "$tmp/glide-chrome"
+swiftc "${options[@]}" mac/Policy.swift mac/tests/PolicyTests.swift -o "$tmp/tests"
+"$tmp/tests"
