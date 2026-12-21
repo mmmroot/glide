@@ -185,9 +185,11 @@ struct WindowMatch<Handle: Hashable>: Equatable {
         guard self == initial else { throw Outcome.focus }
         guard targets.count < 2 else { throw Outcome.ambiguous }
         guard !partial else { throw Outcome.incomplete }
+        if front == chrome {
+            guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
+        }
         guard let target = targets.first else { throw Outcome.notFound }
         if front != chrome { return "FOUND_BACKGROUND" }
-        guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
         return target == focused ? "FOUND_FOREGROUND" : "FOUND_BACKGROUND"
     }
 }

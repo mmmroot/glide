@@ -104,9 +104,15 @@ private struct Chrome {
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != pid || matches(front) else { throw Outcome.focus }
         let app = AXUIElementCreateApplication(pid)
-        guard AXUIElementSetMessagingTimeout(app, 0.4) == .success else { throw Outcome.incomplete }
+        guard AXUIElementSetMessagingTimeout(app, 0.6) == .success else { throw Outcome.incomplete }
         var result = WindowMatch<Node>(front: front.processIdentifier, chrome: pid)
-        if result.front == pid { result.focused = try element(app, "AXFocusedWindow") }
+        func ownedFocus() throws -> Node {
+            let focused = try element(app, "AXFocusedWindow")
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(focused, &owner) == .success, owner == pid else { throw Outcome.identity }
+            return focused
+        }
+        if result.front == pid { result.focused = try ownedFocus() }
         let key = kAXWindowsAttribute as CFString
         var count = 0
         guard AXUIElementGetAttributeValueCount(app, key, &count) == .success, (0...32).contains(count)
@@ -131,7 +137,7 @@ private struct Chrome {
         guard AXUIElementGetAttributeValueCount(app, key, &after) == .success, count == after,
               NSWorkspace.shared.frontmostApplication == front else { throw Outcome.focus }
         if let focused = result.focused {
-            guard try CFEqual(element(app, "AXFocusedWindow"), focused) else { throw Outcome.focus }
+            guard try CFEqual(ownedFocus(), focused) else { throw Outcome.focus }
         }
         try validate(front: false)
         guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }

@@ -160,6 +160,18 @@ enum Tests {
         try duplicate.record(1, matches: true)
         try duplicate.record(2, matches: true)
         precondition(duplicate.multipleSummary(after: duplicate) == "BACKGROUND_MATCHES=1 FOREGROUND_MATCHES=1")
+        duplicate.focused = 3
+        precondition(duplicate.multipleSummary(after: duplicate) == nil)
+        try duplicate.record(3, matches: false)
+        precondition(duplicate.multipleSummary(after: duplicate) == "BACKGROUND_MATCHES=2 FOREGROUND_MATCHES=0")
+        var absent = WindowMatch<Int>(front: 1, chrome: 1)
+        try absent.record(1, matches: false)
+        rejects(.incomplete) { _ = try absent.result(after: absent) }
+        absent.focused = 3
+        rejects(.incomplete) { _ = try absent.result(after: absent) }
+        absent.focused = 1
+        rejects(.notFound) { _ = try absent.result(after: absent) }
+        precondition(WindowURL.matches(URL(string: tw + "/")! as CFURL) == false)
         duplicate.focused = nil
         precondition(duplicate.multipleSummary(after: duplicate) == nil)
         for id in 4...32 { try hits.record(id, matches: false) }
