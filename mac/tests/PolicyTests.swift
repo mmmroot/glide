@@ -98,6 +98,16 @@ enum Tests {
         try requireSignature(errSecSuccess)
         rejects(.changed) { try requireSignature(errSecCSStaticCodeChanged) }
         rejects(.identity) { try requireSignature(errSecCSUnsigned) }
+        try requireStillEmpty(.success, 0)
+        rejects(.incomplete) { try requireStillEmpty(.success, 1) }
+        rejects(.incomplete) { try requireStillEmpty(.cannotComplete, 0) }
+        var attempts = 0
+        rejects(.focus) { try activateOnce(terminated: true) { attempts += 1; return true } }
+        precondition(attempts == 0)
+        rejects(.focus) { try activateOnce(terminated: false) { attempts += 1; return false } }
+        precondition(attempts == 1)
+        try activateOnce(terminated: false) { attempts += 1; return true }
+        precondition(attempts == 2)
         print("Glide Chrome policy passed")
     }
 }

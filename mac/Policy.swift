@@ -107,3 +107,11 @@ func checkedChildren(_ list: CFArray, expected count: Int) throws -> [AXUIElemen
         return object as! AXUIElement
     }
 }
+
+func requireStillEmpty(_ status: AXError, _ count: Int) throws {
+    guard status == .success, count == 0 else { throw Outcome.incomplete }
+}
+
+func activateOnce(terminated: Bool, activate: () -> Bool) throws {
+    guard !terminated, activate() else { throw Outcome.focus }
+}

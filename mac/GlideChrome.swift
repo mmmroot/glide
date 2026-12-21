@@ -35,8 +35,8 @@ private func children(_ node: Node) throws -> [Node] {
     guard status == .success, (0...1024).contains(count) else { throw Outcome.incomplete }
     if count == 0 {
         var confirmed = 0
-        guard AXUIElementGetAttributeValueCount(node, key, &confirmed) == .success, confirmed == 0
-        else { throw Outcome.incomplete }
+        let status = AXUIElementGetAttributeValueCount(node, key, &confirmed)
+        try requireStillEmpty(status, confirmed)
         return []
     }
     var list: CFArray?
@@ -71,7 +71,7 @@ private struct Chrome {
 
     func validate(front: Bool = true) throws {
         let now = try Chrome.running()
-        guard now.pid == pid, now.launch == launch, now.bundle == bundle else { throw Outcome.identity }
+        guard now.application == application, now.pid == pid, now.launch == launch, now.bundle == bundle else { throw Outcome.identity }
         if front {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw Outcome.focus }
         }
@@ -138,7 +138,9 @@ enum GlideChrome {
             let chrome = try Chrome.running()
             if request.activate {
                 try chrome.validate(front: false)
-                guard !chrome.application.isTerminated, chrome.application.activate(options: []) else { throw Outcome.focus }
+                try activateOnce(terminated: chrome.application.isTerminated) {
+                    chrome.application.activate(options: [])
+                }
                 try await Task.sleep(nanoseconds: 700_000_000)
             }
             if request.open {
