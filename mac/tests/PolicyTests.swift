@@ -82,6 +82,19 @@ enum Tests {
         let k = try Request([latin, "--title", "K"])
         rejects(.title) { try k.verify(areas: 1, page: latin, document: nil, landmark: "K", window: "K") }
         rejects(.window) { try k.verify(areas: 1, page: latin, document: nil, landmark: "K", window: "K") }
+        rejects(.arguments) { _ = try Request(["--open", "--activate"] + args) }
+        rejects(.url) { try request.checkDocument("wrong", nil) }
+        rejects(.url) { try request.checkDocument("wrong", url) }
+        for n in [-1, 1, 1025] {
+            rejects(.incomplete) { _ = try checkedChildren(["a", "b"] as CFArray, expected: n) }
+        }
+        let prefix = "Game - Google Chrome - "
+        let full = String(repeating: "é", count: 40)
+        try check(1, url, url, "Game", prefix + full)
+        for bad in ["\u{200d}Name", "\u{301}Name", "\u{e0001}Name", "\u{3164}A", full + "1",
+                    "---", "...", String(repeating: "x", count: 81), "A/B", "Name\u{200d}"] {
+            rejects(.window) { try check(1, url, url, "Game", prefix + bad) }
+        }
         try requireSignature(errSecSuccess)
         rejects(.changed) { try requireSignature(errSecCSStaticCodeChanged) }
         rejects(.identity) { try requireSignature(errSecCSUnsigned) }

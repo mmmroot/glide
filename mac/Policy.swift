@@ -70,9 +70,16 @@ struct Request {
         }) { return }
         // Chrome appends a profile label in multi-profile windows. Never emit it.
         let prefix = title + " - Google Chrome - "
-        let suffix = window.dropFirst(prefix.count)
-        guard window.utf8.starts(with: prefix.utf8), (1...80).contains(suffix.utf8.count),
-              suffix.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || " _-.".unicodeScalars.contains($0) }),
+        let bytes = window.utf8.dropFirst(prefix.utf8.count)
+        guard window.utf8.starts(with: prefix.utf8), (1...80).contains(bytes.count),
+              let suffix = String(bytes: bytes, encoding: .utf8),
+              suffix.unicodeScalars.allSatisfy({ scalar in
+                  if scalar.properties.isDefaultIgnorableCodePoint { return false }
+                  switch scalar.properties.generalCategory {
+                  case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .otherLetter, .decimalNumber: return true
+                  default: return " _-.".unicodeScalars.contains(scalar)
+                  }
+              }),
               suffix.contains(where: { $0.isLetter || $0.isNumber }) else { throw Outcome.window }
     }
 }

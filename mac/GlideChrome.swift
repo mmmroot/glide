@@ -33,7 +33,12 @@ private func children(_ node: Node) throws -> [Node] {
     let status = AXUIElementGetAttributeValueCount(node, key, &count)
     if status == .attributeUnsupported || status == .noValue { return [] }
     guard status == .success, (0...1024).contains(count) else { throw Outcome.incomplete }
-    if count == 0 { return [] }
+    if count == 0 {
+        var confirmed = 0
+        guard AXUIElementGetAttributeValueCount(node, key, &confirmed) == .success, confirmed == 0
+        else { throw Outcome.incomplete }
+        return []
+    }
     var list: CFArray?
     guard AXUIElementCopyAttributeValues(node, key, 0, count + 1, &list) == .success,
           let list else { throw Outcome.incomplete }
@@ -41,6 +46,7 @@ private func children(_ node: Node) throws -> [Node] {
 }
 
 private struct Chrome {
+    let application: NSRunningApplication
     let pid: pid_t
     let launch: Date
     let bundle: URL
@@ -60,7 +66,7 @@ private struct Chrome {
               SecRequirementCreateWithString(requirement as CFString, flags, &rule) == errSecSuccess,
               let code, let rule else { throw Outcome.identity }
         try requireSignature(SecCodeCheckValidity(code, flags, rule))
-        return Chrome(pid: app.processIdentifier, launch: launch, bundle: bundle)
+        return Chrome(application: app, pid: app.processIdentifier, launch: launch, bundle: bundle)
     }
 
     func validate(front: Bool = true) throws {
@@ -132,8 +138,7 @@ enum GlideChrome {
             let chrome = try Chrome.running()
             if request.activate {
                 try chrome.validate(front: false)
-                guard let app = NSRunningApplication(processIdentifier: chrome.pid),
-                      app.launchDate == chrome.launch, app.activate(options: []) else { throw Outcome.focus }
+                guard !chrome.application.isTerminated, chrome.application.activate(options: []) else { throw Outcome.focus }
                 try await Task.sleep(nanoseconds: 700_000_000)
             }
             if request.open {
