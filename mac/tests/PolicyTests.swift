@@ -168,6 +168,14 @@ func tabChecks() throws {
     rejects(.moved) { _ = try ChromeEvent.ids(reply(list([]), error: .init(int32: -1728))) }
     rejects(.moved) { _ = try ChromeEvent.id(reply(text("7"), error: .init(int32: -1728))) }
     expect(try ChromeEvent.ids(reply(list([text("7")]), error: .init(int32: 0))) == [7])
+    // Only a whole 32-bit error is read; a short or truncated one must not pass as "no error".
+    var short = Int16(0)
+    for malformed in [NSAppleEventDescriptor(descriptorType: code("shor"), bytes: &short, length: 2),
+                      NSAppleEventDescriptor(descriptorType: code("long"), bytes: &short, length: 2),
+                      NSAppleEventDescriptor(descriptorType: code("long"), bytes: nil, length: 0)] {
+        rejects(.incomplete) { _ = try ChromeEvent.ids(reply(list([text("7")]), error: malformed)) }
+        rejects(.incomplete) { _ = try ChromeEvent.id(reply(text("7"), error: malformed)) }
+    }
     for denied in [-1743, -1744] as [Int32] {
         rejects(.automation) { _ = try ChromeEvent.ids(reply(list([text("7")]), error: .init(int32: denied))) }
         precondition(sendFailure(Int(denied)) == .automation)

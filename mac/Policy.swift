@@ -268,7 +268,8 @@ enum ChromeEvent {
 
     private static func result(_ reply: Descriptor) throws -> Descriptor {
         if let error = reply.paramDescriptor(forKeyword: code("errn")) {
-            guard [code("long"), code("shor")].contains(error.descriptorType) else { throw Outcome.incomplete }
+            guard error.descriptorType == code("long"), error.data.count == MemoryLayout<Int32>.size
+            else { throw Outcome.incomplete }
             if error.int32Value != 0 { throw sendFailure(Int(error.int32Value)) }
         }
         guard let value = reply.paramDescriptor(forKeyword: code("----")) else { throw Outcome.incomplete }
