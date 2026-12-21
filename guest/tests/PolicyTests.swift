@@ -77,10 +77,20 @@ enum PolicyTests {
         precondition(!consumeWidget(frame, &available, screen))
         available = [frame, frame]
         precondition(!consumeWidget(frame, &available, screen))
+        precondition(available == [frame, frame])
         for invalid in [CGRect.zero, .null, .infinite, screen,
+                        CGRect(x: -1, y: 0, width: 200, height: 100),
+                        CGRect(x: 700, y: 0, width: 200, height: 100),
+                        CGRect(x: CGFloat.nan, y: 0, width: 10, height: 10),
+                        CGRect(x: CGFloat.infinity, y: 0, width: 10, height: 10),
                         CGRect(x: 0, y: 0, width: -1, height: 4), CGRect(x: 0, y: 0, width: 3, height: 0)] {
             available = [invalid]
             precondition(!consumeWidget(invalid, &available, screen))
+            precondition(available.count == 1)
+            precondition(available[0].origin.x.bitPattern == invalid.origin.x.bitPattern)
+            precondition(available[0].origin.y.bitPattern == invalid.origin.y.bitPattern)
+            precondition(available[0].size.width.bitPattern == invalid.size.width.bitPattern)
+            precondition(available[0].size.height.bitPattern == invalid.size.height.bitPattern)
         }
         precondition(!supportedHeadingChildren(count: -1, role: nil, text: nil))
         precondition(supportedHeadingChildren(count: 0, role: nil, text: nil))

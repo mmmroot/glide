@@ -74,7 +74,9 @@ func supportedHeadingChildren(count: Int, role: String?, text: String?) -> Bool 
 }
 
 func consumeWidget(_ frame: CGRect, _ background: inout [CGRect], _ screen: CGRect) -> Bool {
-    guard !frame.isNull, !frame.isInfinite, frame.size.width > 0, frame.size.height > 0,
+    guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.size.width.isFinite, frame.size.height.isFinite,
+          !frame.isNull, !frame.isInfinite, frame.size.width > 0, frame.size.height > 0,
           screen.contains(frame), frame != screen,
           let index = background.firstIndex(of: frame), background.lastIndex(of: frame) == index
     else { return false }

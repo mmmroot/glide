@@ -67,7 +67,7 @@ private func emptyAttributes(_ node: AXUIElement) throws {
     }
 }
 
-private func checkSystemPlane(_ service: AXUIElement, _ identifier: String, _ background: [CGRect]) throws {
+private func checkSystemPlane(_ service: AXUIElement, _ identifier: String, _ background: [CGRect], _ screen: CGRect) throws {
     try check(AXUIElementSetMessagingTimeout(service, 1) == .success)
     let windows = try children(service, "AXWindows")
     if identifier == "com.apple.dock" {
@@ -78,7 +78,7 @@ private func checkSystemPlane(_ service: AXUIElement, _ identifier: String, _ ba
     // for alerts before inspecting container emptiness. Never dismiss an alert.
     try check(windows.count <= 16)
     var available = background
-    var containers = [AXUIElement]()
+    var containers = [(element: AXUIElement, role: String?, subrole: String?)]()
     var dialogs = [AXUIElement]()
     var widgets = [AXUIElement]()
     for window in windows {
@@ -95,21 +95,22 @@ private func checkSystemPlane(_ service: AXUIElement, _ identifier: String, _ ba
             try check(containers.count + remaining.count < 100)
             let sub = try attribute(item, "AXSubrole") as? String
             if sub == "AXNotificationCenterAlert" { throw Interruption.alert }
-            containers.append(item)
             let role = try attribute(item, "AXRole") as? String
+            containers.append((item, role, sub))
             if role == "AXGroup" || role == "AXScrollArea" {
-                remaining += try children(item)
+                let next = try children(item)
+                try check(containers.count + remaining.count + next.count <= 100)
+                remaining += next
             }
         }
     }
-    for item in containers {
-        try check(try isEmptyContainer(attribute(item, "AXRole") as? String,
-                                       attribute(item, "AXSubrole") as? String))
-        try emptyAttributes(item)
+    for entry in containers {
+        try check(isEmptyContainer(entry.role, entry.subrole))
+        try emptyAttributes(entry.element)
     }
     for dialog in dialogs { try emptyAttributes(dialog) }
     for widget in widgets {
-        try check(try consumeWidget(boundsOf(widget), &available, CGDisplayBounds(CGMainDisplayID())))
+        try check(try consumeWidget(boundsOf(widget), &available, screen))
     }
 }
 
@@ -128,6 +129,7 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
     let frame = try boundsOf(window)
     guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly],
                                                   kCGNullWindowID) as? [[String: Any]] else { throw Stop(line: #line) }
+    let screen = CGDisplayBounds(CGMainDisplayID())
     var above = [CGRect]()
     for row in windows {
         guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
@@ -141,7 +143,7 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
         if let system = NSRunningApplication(processIdentifier: owner),
            let identifier = system.bundleIdentifier, !system.isTerminated,
            let path = system.bundleURL?.resolvingSymlinksInPath().path,
-           isSystemPlane(identifier, layer, rect, CGDisplayBounds(CGMainDisplayID())) {
+           isSystemPlane(identifier, layer, rect, screen) {
             let app = identifier == "com.apple.dock" ? "Dock" : "NotificationCenter"
             try check(path == "/System/Library/CoreServices/\(app).app")
             try verifyApple(owner, identifier)
@@ -153,7 +155,7 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
                       let rectangle = CGRect(dictionaryRepresentation: bounds) else { throw Stop(line: #line) }
                 return level < 0 ? rectangle : nil
             }
-            try checkSystemPlane(AXUIElementCreateApplication(owner), identifier, background)
+            try checkSystemPlane(AXUIElementCreateApplication(owner), identifier, background, screen)
             continue
         }
         if layer >= 0 && rect.width > 1 && rect.height > 1 { above.append(rect) }
