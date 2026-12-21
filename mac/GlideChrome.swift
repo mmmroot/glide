@@ -141,7 +141,7 @@ private struct Chrome {
         guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
         var after = 0
         guard AXUIElementGetAttributeValueCount(app, key, &after) == .success, count == after,
-              NSWorkspace.shared.frontmostApplication == front else { throw Outcome.focus }
+              NSWorkspace.shared.frontmostApplication == front, !front.isTerminated else { throw Outcome.focus }
         if let focused = result.focused {
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
             guard try CFEqual(ownedFocus(app), focused) else { throw Outcome.focus }
@@ -211,13 +211,14 @@ enum GlideChrome {
                     guard try read(target, "AXRole") as? String == "AXWindow",
                           try read(target, "AXSubrole") as? String == "AXStandardWindow" else { throw Outcome.incomplete }
                     guard try WindowURL.matches(read(target, "AXDocument")) == true else { throw Outcome.url }
+                    try chrome.validate(front: second.front == chrome.pid)
                     if second.front == chrome.pid {
                         let focus = try chrome.ownedFocus(AXUIElementCreateApplication(chrome.pid))
                         guard let expected = second.focused, CFEqual(focus, expected),
                               !CFEqual(focus, target) else { throw Outcome.focus }
                     }
-                    try chrome.validate(front: second.front == chrome.pid)
-                    guard NSWorkspace.shared.frontmostApplication == front, !front.isTerminated else { throw Outcome.focus }
+                    guard NSWorkspace.shared.frontmostApplication == front, !front.isTerminated,
+                          !chrome.application.isTerminated else { throw Outcome.focus }
                     guard ProcessInfo.processInfo.systemUptime < deadline else { throw Outcome.incomplete }
                     print(second.partial ? "PICKED_BACKGROUND PARTIAL" : "PICKED_BACKGROUND")
                     return

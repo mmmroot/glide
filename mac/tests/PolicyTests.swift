@@ -199,7 +199,17 @@ enum Tests {
         rejects(.incomplete) { _ = try absent.pick(after: absent) }
         absent.focused = 99
         rejects(.incomplete) { _ = try absent.pick(after: absent) }
+        rejects(.focus) { _ = try reverse.result(after: duplicate) }
+        var missing = WindowMatch<Int>(front: 44, chrome: 1)
+        try missing.record(1, matches: false)
+        rejects(.notFound) { _ = try missing.pick(after: missing) }
+        try missing.record(2, matches: nil)
+        rejects(.incomplete) { _ = try missing.pick(after: missing) }
         duplicate.partial = true
+        duplicate.front = 1
+        let partialBehind = try duplicate.pick(after: duplicate)
+        precondition(partialBehind == 2)
+        duplicate.front = 44
         let partialPick = try duplicate.pick(after: duplicate)
         precondition(partialPick == 1)
         try requireOwner(.success, owner: 4, expected: 4)
