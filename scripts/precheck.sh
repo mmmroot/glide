@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bash -n scripts/precheck.sh
 git diff --check HEAD
+git diff --check origin/main...HEAD
 [[ $(uname -sm) == 'Darwin arm64' ]] || { echo 'Requires Apple silicon macOS' >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

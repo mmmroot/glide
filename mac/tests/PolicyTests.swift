@@ -43,6 +43,26 @@ enum Tests {
         for role in ["AXDialog", "AXSheet", "AXMenu", "AXPopover", "AXAlert"] {
             rejects(.interrupted) { _ = try inspectChildren(role: role, subrole: nil) }
         }
+        for subrole in ["AXDialog", "AXSystemDialog", "AXApplicationAlert", "AXApplicationDialog",
+                        "AXFloatingWindow", "AXSystemFloatingWindow"] {
+            rejects(.interrupted) { _ = try inspectChildren(role: "AXWindow", subrole: subrole) }
+        }
+        for suffix in ["", " – Google Chrome"] { try check(1, url, url, "Game", "Game" + suffix) }
+        for suffix in [" - Personal", " (Incognito)"] {
+            rejects(.window) { try check(1, url, nil, "Game", "Game - Google Chrome" + suffix) }
+        }
+        let latin = "https://example.org/K"
+        let kelvin = "https://example.org/\u{212a}"
+        let exact = try Request([latin, "--title", "Game"])
+        for (page, document) in [(latin, kelvin), (kelvin, latin)] {
+            rejects(.url) { try exact.verify(areas: 1, page: page, document: document, landmark: "Game", window: "Game") }
+        }
+        for title in ["\u{00a0}", "\u{3000}", "a\n", "a\u{2028}", "a\u{2029}", String(repeating: "é", count: 81)] {
+            rejects(.arguments) { _ = try Request([url, "--title", title]) }
+        }
+        for bad in ["https://.example.org/", "https://example.org./", url + String(repeating: "a", count: 1025)] {
+            rejects(.arguments) { _ = try Request([bad, "--title", "Game"]) }
+        }
         try requireSignature(errSecSuccess)
         rejects(.changed) { try requireSignature(errSecCSStaticCodeChanged) }
         rejects(.identity) { try requireSignature(errSecCSUnsigned) }

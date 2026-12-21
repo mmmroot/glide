@@ -36,8 +36,13 @@ private func children(_ node: Node) throws -> [Node] {
     if count == 0 { return [] }
     var list: CFArray?
     guard AXUIElementCopyAttributeValues(node, key, 0, count, &list) == .success,
-          let nodes = list as? [Node], nodes.count == count else { throw Outcome.incomplete }
-    return nodes
+          let list, CFArrayGetCount(list) == count else { throw Outcome.incomplete }
+    return try (0..<count).map { index in
+        guard let pointer = CFArrayGetValueAtIndex(list, index) else { throw Outcome.incomplete }
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        guard CFGetTypeID(object) == AXUIElementGetTypeID() else { throw Outcome.incomplete }
+        return object as! Node
+    }
 }
 
 private struct Chrome {
@@ -92,7 +97,7 @@ private struct Chrome {
               try read(window, "AXMinimized") as? Bool == false,
               try read(window, "AXModal") as? Bool != true else { throw Outcome.interrupted }
         let document = try address(window, "AXDocument")
-        if let document, document != request.url.absoluteString { throw Outcome.url }
+        if let document, !request.accepts(document) { throw Outcome.url }
         var stack = [(window, 0)]
         var seen = Set<Node>()
         var area: Node?
@@ -109,8 +114,11 @@ private struct Chrome {
             stack += items.map { ($0, depth + 1) }
         }
         guard let area else { throw Outcome.web }
-        guard try address(area, "AXURL") == request.url.absoluteString else { throw Outcome.url }
-        try request.verify(areas: 1, page: address(area, "AXURL"), document: document,
+        let page = try address(area, "AXURL")
+        guard request.accepts(page) else { throw Outcome.url }
+        let current = try address(window, "AXDocument")
+        guard (document == nil) == (current == nil) else { throw Outcome.incomplete }
+        try request.verify(areas: 1, page: page, document: current,
                            landmark: read(area, "AXTitle") as? String, window: read(window, "AXTitle") as? String)
         try validate()
         guard try CFEqual(element(app, "AXFocusedWindow"), window) else { throw Outcome.focus }

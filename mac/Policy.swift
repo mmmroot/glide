@@ -38,17 +38,22 @@ struct Request {
               !["localhost", "internal", "local", "invalid", "test", "onion", "arpa", "home", "lan"].contains(suffix),
               host.components(separatedBy: ".").allSatisfy({
                   (1...63).contains($0.count) && !$0.hasPrefix("-") && !$0.hasSuffix("-")
-              }), !label.trimmingCharacters(in: .whitespaces).isEmpty, label.utf8.count <= 160,
+              }), label.unicodeScalars.contains(where: { !$0.properties.isWhitespace }), label.utf8.count <= 160,
               label.unicodeScalars.allSatisfy({ ![.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) })
         else { throw Outcome.arguments }
         url = value
         title = label
     }
 
+    func accepts(_ address: String?) -> Bool {
+        guard let address else { return false }
+        return address.utf8.elementsEqual(url.absoluteString.utf8)
+    }
+
     func verify(areas: Int, page: String?, document: String?, landmark: String?, window: String?) throws {
         guard areas != 0 else { throw Outcome.web }
         guard areas == 1 else { throw Outcome.ambiguous }
-        guard page == url.absoluteString, document == nil || document == page else { throw Outcome.url }
+        guard accepts(page), document == nil || accepts(document) else { throw Outcome.url }
         guard let landmark, landmark.utf8.elementsEqual(title.utf8) else { throw Outcome.title }
         guard let window, [title, title + " - Google Chrome", title + " – Google Chrome"].contains(where: {
             window.utf8.elementsEqual($0.utf8)
@@ -58,7 +63,7 @@ struct Request {
 
 func inspectChildren(role: String, subrole: String?) throws -> Bool {
     if ["AXSheet", "AXDialog", "AXMenu", "AXPopover", "AXDrawer", "AXAlert"].contains(role)
-        || ["AXDialog", "AXSystemDialog", "AXApplicationAlert", "AXApplicationDialog", "AXFloatingWindow"].contains(subrole ?? "") {
+        || ["AXDialog", "AXSystemDialog", "AXApplicationAlert", "AXApplicationDialog", "AXFloatingWindow", "AXSystemFloatingWindow"].contains(subrole ?? "") {
         throw Outcome.interrupted
     }
     return role != "AXWebArea"
