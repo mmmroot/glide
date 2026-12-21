@@ -119,6 +119,32 @@ enum Tests {
                       ProcessIdentity(pid: 45, launch: time, bundle: path.appendingPathComponent("other"))] {
             precondition(!pinned.accepts(other, sameInstance: true, terminated: false))
         }
+        let game = try Request(["--twetris-check"])
+        precondition(game.checkGame && !game.open && !game.activate)
+        precondition(game.url.absoluteString == "https://twetch.com/g/twetris")
+        for fields in [["--open", "--twetris-check"], ["--activate", "--twetris-check"],
+                       ["--twetris-check"] + args, ["--twetris-practice"]] {
+            rejects(.arguments) { _ = try Request(fields) }
+        }
+        for role in ["AXTextField", "AXComboBox", "AXSearchField", "AXTextArea", "AXLink", "AXSecureTextField"] {
+            let source = try LabelSource.source(role: role, subrole: nil)
+            precondition(source == .skip)
+        }
+        rejects(.embedded) { _ = try LabelSource.source(role: "AXWebArea", subrole: nil) }
+        rejects(.interrupted) { _ = try LabelSource.source(role: "AXSheet", subrole: nil) }
+        precondition(Clue.classify("free play").contains(.free))
+        precondition(Clue.classify("Free play for $1") == [.cost])
+        precondition(Clue.classify("practice mode") == [.practice])
+        precondition(Clue.classify("WIN $1") == [.cost, .reward])
+        precondition(Clue.classify("paid drop") == [.cost])
+        var signals = Signals()
+        signals.add("Wallet", inRegion: false)
+        precondition(signals.summary == "PAGE_SIGNALS_UNSCOPED WALLET PLAY_UNVERIFIED")
+        try signals.region()
+        rejects(.regions) { try signals.region() }
+        signals.add("practice", inRegion: true)
+        signals.add("Prize pool", inRegion: true)
+        precondition(signals.summary == "REGION_SIGNALS PRACTICE REWARD PLAY_UNVERIFIED")
         print("Glide Chrome policy passed")
     }
 }

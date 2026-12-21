@@ -3,6 +3,8 @@ import Foundation
 import Security
 
 enum Outcome: String, Error {
+    case embedded = "EMBEDDED_CONTENT"
+    case regions = "MULTIPLE_REGIONS"
     case arguments = "INVALID_REQUEST"
     case permission = "ACCESSIBILITY_UNAVAILABLE"
     case changed = "CHROME_RELAUNCH_REQUIRED"
@@ -23,11 +25,14 @@ struct Request {
     let title: String
     let open: Bool
     let activate: Bool
+    let checkGame: Bool
 
     init(_ args: [String]) throws {
         open = args.first == "--open"
         activate = args.first == "--activate"
-        let fields = Array(args.dropFirst(open || activate ? 1 : 0))
+        checkGame = args == ["--twetris-check"]
+        let fields = checkGame ? ["https://twetch.com/g/twetris", "--title", "G/twetris | Twetch"]
+                               : Array(args.dropFirst(open || activate ? 1 : 0))
         guard fields.count == 3, fields[1] == "--title" else { throw Outcome.arguments }
         let raw = fields[0]
         let label = fields[2]
@@ -123,5 +128,67 @@ struct ProcessIdentity: Equatable {
 
     func accepts(_ candidate: ProcessIdentity, sameInstance: Bool, terminated: Bool) -> Bool {
         sameInstance && !terminated && self == candidate
+    }
+}
+
+enum Clue: String, CaseIterable {
+    case practice = "PRACTICE"
+    case free = "FREE_PLAY"
+    case cost = "COST"
+    case reward = "REWARD"
+    case wallet = "WALLET"
+
+    static func classify(_ label: String) -> Set<Clue> {
+        var result = Set<Clue>()
+        let text = label.precomposedStringWithCompatibilityMapping.lowercased()
+        if ["practice", "practice mode", "play practice"].contains(text) { result.insert(.practice) }
+        if ["free play", "play free", "play for free"].contains(text) { result.insert(.free) }
+        if ["$", "¢", "sats", "bsv", "cost", "fee", "paid", "per drop", "buy ", "pay "].contains(where: text.contains) {
+            result.insert(.cost)
+        }
+        if ["win ", "winner", "prize", "payout", "jackpot", "pot ", "reward", "pool"].contains(where: text.contains) {
+            result.insert(.reward)
+        }
+        if ["wallet", "deposit", "balance"].contains(where: text.contains) { result.insert(.wallet) }
+        return result
+    }
+}
+
+enum LabelSource {
+    case skip, descend, name, text
+
+    static func source(role: String, subrole: String?) throws -> LabelSource {
+        guard try inspectChildren(role: role, subrole: subrole) else { throw Outcome.embedded }
+        if subrole == "AXSecureTextField" { return .skip }
+        switch role {
+        case "AXLink", "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField",
+             "AXSecureTextField", "AXImage", "AXMenuButton", "AXSlider": return .skip
+        case "AXStaticText": return .text
+        case "AXButton", "AXHeading": return .name
+        default: return .descend
+        }
+    }
+}
+
+struct Signals: Equatable {
+    var regions = 0
+    var scoped = Set<Clue>()
+    var page = Set<Clue>()
+
+    mutating func region() throws {
+        guard regions == 0 else { throw Outcome.regions }
+        regions += 1
+    }
+
+    mutating func add(_ label: String, inRegion: Bool) {
+        let clues = Clue.classify(label)
+        page.formUnion(clues)
+        if inRegion { scoped.formUnion(clues) }
+    }
+
+    var summary: String {
+        let hits = regions == 1 ? scoped : page
+        return ([regions == 1 ? "REGION_SIGNALS" : "PAGE_SIGNALS_UNSCOPED"] +
+                Clue.allCases.filter(hits.contains).map(\.rawValue) + ["PLAY_UNVERIFIED"]).joined(separator: " ")
     }
 }

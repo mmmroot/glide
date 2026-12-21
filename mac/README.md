@@ -24,3 +24,9 @@ A nonzero result is inconclusive. CHROME_RELAUNCH_REQUIRED means macOS reports a
 This is a separate Swift entry point in the Glide fork. It uses the bounded accessibility traversal pattern of Glide's PerceptionAXReader and PerceptionAXSupport. It omits the normal AX preparation writes and stops at each web root. It avoids linking the desktop app, FluidAudio, model clients, screen capture and the action executor. The original app and package manifests are unchanged.
 
 For multi-profile windows the optional label is limited to 80 UTF-8 bytes, letters, decimal digits, ASCII spaces and `_ - .`. Labels containing separate combining marks, emoji or unsupported punctuation can give WINDOW_MISMATCH. This conservative check can reject legitimate names and never changes the user's profile.
+
+## Read-only Twetris signal check
+
+`build/glide-chrome --twetris-check` accepts no other arguments. It requires the public game page already focused, checks the same URL and title before and after the scan, and reads only accessibility metadata and short labels. It emits a closed set of possible cost, prize, wallet or practice clues. A main landmark can include unrelated content. PAGE_SIGNALS_UNSCOPED can include navigation and sidebars. Neither output proves a fee, a prize, a free mode or safety. Even a positive practice clue needs independent verification.
+
+Links, inputs, long labels and offscreen content are skipped. A canvas, CSS opacity, clipped content, user posts and stale accessibility data can mislead this check. Browser extensions and site scripts can change content. PID reuse and changes between observations cannot be ruled out atomically. The command never presses a control or joins a game. Do not use an observation as authorization to spend or play.
