@@ -1,0 +1,43 @@
+import Foundation
+
+struct Target {
+    let url: String
+    let heading: String
+
+    init?(_ url: String, _ heading: String) {
+        guard url.utf8.count <= 1024, !heading.isEmpty, heading.utf8.count <= 160,
+              heading.rangeOfCharacter(from: .controlCharacters) == nil,
+              url.range(of: #"\Ahttps://[a-z0-9.-]+/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*\z"#,
+                        options: .regularExpression) != nil,
+              let host = URL(string: url)?.host, host.count <= 253, host.contains("."),
+              let suffix = host.split(separator: ".").last, suffix.allSatisfy({ $0.isLetter }),
+              host.components(separatedBy: ".").allSatisfy({
+                  !$0.isEmpty && $0.count <= 63 && !$0.hasPrefix("-") && !$0.hasSuffix("-")
+              }) else { return nil }
+        self.url = url
+        self.heading = heading
+    }
+}
+
+struct Evidence {
+    var documents = [String]()
+    var pages = [String]()
+    var headings = [String]()
+    var tabs = 0
+    var blocked = false
+
+    mutating func inspect(_ role: String, _ subrole: String?) -> Bool {
+        if ["AXSheet", "AXDialog", "AXPopover", "AXMenu", "AXDrawer", "AXAlert"].contains(role)
+            || ["AXDialog", "AXSystemDialog", "AXSecureTextField", "AXApplicationAlert",
+                "AXApplicationDialog", "AXStandardWindowModal"].contains(subrole ?? "") {
+            blocked = true
+        }
+        if role == "AXRadioButton" && subrole == "AXTabButton" { tabs += 1 }
+        return !blocked && !["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
+    }
+
+    func matches(_ target: Target) -> Bool {
+        !blocked && tabs == 1 && documents == [target.url] && pages == [target.url]
+            && headings.filter { $0 == target.heading }.count == 1
+    }
+}
