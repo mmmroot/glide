@@ -98,6 +98,59 @@ private struct Chrome {
         try validate(front: false)
     }
 
+    func signals(_ page: Node, _ request: Request) throws -> Signals {
+        guard request.checkGame else { throw Outcome.arguments }
+        let viewport = try bounds(page)
+        guard !viewport.isEmpty else { throw Outcome.incomplete }
+        var evidence = Signals()
+        var seen = Set<Node>()
+        var stack = try children(page).map { ($0, 1, false) }
+        while let (item, depth, inRegion) = stack.popLast() {
+            guard depth <= 48, seen.count < 1600, seen.insert(item).inserted,
+                  let role = try read(item, "AXRole") as? String else { throw Outcome.incomplete }
+            if seen.count % 32 == 1 {
+                try validate()
+                guard try request.accepts(address(page, "AXURL")) else { throw Outcome.url }
+            }
+            let sub = try read(item, "AXSubrole") as? String
+            let source = try LabelSource.source(role: role, subrole: sub)
+            if source == .skip { continue }
+            var scoped = inRegion
+            if sub == "AXLandmarkMain" || (role == "AXGroup" && !inRegion) {
+                let name = try read(item, "AXDescription") as? String
+                if sub == "AXLandmarkMain" || name == "Twetris" {
+                    try evidence.region()
+                    scoped = true
+                }
+            }
+            if source == .descend {
+                let items = try children(item)
+                guard seen.count + stack.count + items.count <= 1600 else { throw Outcome.incomplete }
+                stack += items.map { ($0, depth + 1, scoped) }
+                continue
+            }
+            guard try read(item, "AXHidden") as? Bool != true,
+                  try viewport.intersects(bounds(item)) else { continue }
+            let keys = source == .text ? ["AXValue"] : ["AXTitle", "AXDescription"]
+            for key in keys {
+                if let label = try read(item, key) as? String, label.utf8.count <= 512 {
+                    evidence.add(label, inRegion: scoped)
+                }
+            }
+        }
+        return evidence
+    }
+
+    private func bounds(_ item: Node) throws -> CGRect {
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard let pos = try read(item, "AXPosition"), let dim = try read(item, "AXSize"),
+              CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(dim) == AXValueGetTypeID(),
+              AXValueGetValue(pos as! AXValue, .cgPoint, &point),
+              AXValueGetValue(dim as! AXValue, .cgSize, &size) else { throw Outcome.incomplete }
+        return CGRect(origin: point, size: size)
+    }
+
     func snapshot(_ request: Request) throws -> (Node, Node) {
         try validate()
         let app = AXUIElementCreateApplication(pid)
@@ -160,7 +213,14 @@ enum GlideChrome {
             try await Task.sleep(nanoseconds: 350_000_000)
             let second = try chrome.snapshot(request)
             guard CFEqual(first.0, second.0), CFEqual(first.1, second.1) else { throw Outcome.focus }
-            print("VIEWED")
+            if request.checkGame {
+                let result = try chrome.signals(second.1, request)
+                let last = try chrome.snapshot(request)
+                guard CFEqual(second.0, last.0), CFEqual(second.1, last.1) else { throw Outcome.focus }
+                print(result.summary)
+            } else {
+                print("VIEWED")
+            }
         } catch let reason as Outcome {
             print(reason.rawValue)
             exit(2)
