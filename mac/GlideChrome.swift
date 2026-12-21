@@ -35,8 +35,8 @@ private func children(_ node: Node) throws -> [Node] {
     guard status == .success, (0...1024).contains(count) else { throw Outcome.incomplete }
     if count == 0 {
         var confirmed = 0
-        let status = AXUIElementGetAttributeValueCount(node, key, &confirmed)
-        try requireStillEmpty(status, confirmed)
+        let confirmStatus = AXUIElementGetAttributeValueCount(node, key, &confirmed)
+        try requireStillEmpty(confirmStatus, confirmed)
         return []
     }
     var list: CFArray?
@@ -69,11 +69,19 @@ private struct Chrome {
         return Chrome(application: app, pid: app.processIdentifier, launch: launch, bundle: bundle)
     }
 
+    func matches(_ app: NSRunningApplication?) -> Bool {
+        guard let app, let date = app.launchDate,
+              let path = app.bundleURL?.resolvingSymlinksInPath() else { return false }
+        let expected = ProcessIdentity(pid: pid, launch: launch, bundle: bundle)
+        let candidate = ProcessIdentity(pid: app.processIdentifier, launch: date, bundle: path)
+        return expected.accepts(candidate, sameInstance: app == application, terminated: app.isTerminated)
+    }
+
     func validate(front: Bool = true) throws {
         let now = try Chrome.running()
-        guard now.application == application, now.pid == pid, now.launch == launch, now.bundle == bundle else { throw Outcome.identity }
+        guard matches(now.application) else { throw Outcome.identity }
         if front {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw Outcome.focus }
+            guard matches(NSWorkspace.shared.frontmostApplication) else { throw Outcome.focus }
         }
     }
 
@@ -86,7 +94,8 @@ private struct Chrome {
         config.promptsUserIfNeeded = false
         try validate(front: false)
         let app = try await NSWorkspace.shared.open([url], withApplicationAt: bundle, configuration: config)
-        guard app.processIdentifier == pid, app.launchDate == launch else { throw Outcome.opened }
+        guard matches(app) else { throw Outcome.opened }
+        try validate(front: false)
     }
 
     func snapshot(_ request: Request) throws -> (Node, Node) {

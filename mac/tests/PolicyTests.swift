@@ -108,6 +108,17 @@ enum Tests {
         precondition(attempts == 1)
         try activateOnce(terminated: false) { attempts += 1; return true }
         precondition(attempts == 2)
+        let time = Date(timeIntervalSince1970: 123)
+        let path = URL(fileURLWithPath: "/test.app")
+        let pinned = ProcessIdentity(pid: 45, launch: time, bundle: path)
+        precondition(pinned.accepts(pinned, sameInstance: true, terminated: false))
+        precondition(!pinned.accepts(pinned, sameInstance: false, terminated: false))
+        precondition(!pinned.accepts(pinned, sameInstance: true, terminated: true))
+        for other in [ProcessIdentity(pid: 46, launch: time, bundle: path),
+                      ProcessIdentity(pid: 45, launch: time.addingTimeInterval(1), bundle: path),
+                      ProcessIdentity(pid: 45, launch: time, bundle: path.appendingPathComponent("other"))] {
+            precondition(!pinned.accepts(other, sameInstance: true, terminated: false))
+        }
         print("Glide Chrome policy passed")
     }
 }

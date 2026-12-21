@@ -115,3 +115,13 @@ func requireStillEmpty(_ status: AXError, _ count: Int) throws {
 func activateOnce(terminated: Bool, activate: () -> Bool) throws {
     guard !terminated, activate() else { throw Outcome.focus }
 }
+
+struct ProcessIdentity: Equatable {
+    let pid: pid_t
+    let launch: Date
+    let bundle: URL
+
+    func accepts(_ candidate: ProcessIdentity, sameInstance: Bool, terminated: Bool) -> Bool {
+        sameInstance && !terminated && self == candidate
+    }
+}
