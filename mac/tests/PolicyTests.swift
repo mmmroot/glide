@@ -176,6 +176,21 @@ enum Tests {
         precondition(duplicate.multipleSummary(after: duplicate) == nil)
         for id in 4...32 { try hits.record(id, matches: false) }
         rejects(.incomplete) { try hits.record(33, matches: false) }
+        guard case .pickTwetris = try Command(["--pick-twetris"]) else { fatalError() }
+        rejects(.arguments) { _ = try Command(["--pick-twetris", "--activate"]) }
+        rejects(.incomplete) { _ = try duplicate.pick(after: duplicate) }
+        duplicate.focused = 1
+        let behindActive = try duplicate.pick(after: duplicate)
+        precondition(behindActive == 2)
+        duplicate.front = 44
+        let firstMatch = try duplicate.pick(after: duplicate)
+        precondition(firstMatch == 1)
+        var reverse = duplicate
+        reverse.targets.reverse()
+        rejects(.focus) { _ = try reverse.pick(after: duplicate) }
+        try requireOwner(.success, owner: 4, expected: 4)
+        rejects(.identity) { try requireOwner(.success, owner: 3, expected: 4) }
+        rejects(.identity) { try requireOwner(.cannotComplete, owner: 4, expected: 4) }
         print("Glide Chrome policy passed")
     }
 }

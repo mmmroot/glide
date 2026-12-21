@@ -129,10 +129,12 @@ struct ProcessIdentity: Equatable {
 
 enum Command {
     case findTwetris
+    case pickTwetris
     case observe(Request)
 
     init(_ args: [String]) throws {
         if args == ["--find-twetris"] { self = .findTwetris }
+        else if args == ["--pick-twetris"] { self = .pickTwetris }
         else { self = .observe(try Request(args)) }
     }
 }
@@ -158,7 +160,7 @@ enum WindowURL {
 
 struct WindowMatch<Handle: Hashable>: Equatable {
     var windows = Set<Handle>()
-    var targets = Set<Handle>()
+    var targets = [Handle]()
     var partial = false
     var focused: Handle?
     var front: pid_t
@@ -166,8 +168,19 @@ struct WindowMatch<Handle: Hashable>: Equatable {
 
     mutating func record(_ window: Handle, matches: Bool?) throws {
         guard windows.count < 32, windows.insert(window).inserted else { throw Outcome.incomplete }
-        if matches == true { targets.insert(window) }
+        if matches == true { targets.append(window) }
         if matches == nil { partial = true }
+    }
+
+    func pick(after initial: Self) throws -> Handle {
+        guard self == initial else { throw Outcome.focus }
+        if front == chrome {
+            guard let focused, windows.contains(focused) else { throw Outcome.incomplete }
+        }
+        guard let match = targets.first(where: { front != chrome || $0 != focused }) else {
+            throw Outcome.incomplete
+        }
+        return match
     }
 
     func multipleSummary(after initial: Self) -> String? {
@@ -192,4 +205,8 @@ struct WindowMatch<Handle: Hashable>: Equatable {
         if front != chrome { return "FOUND_BACKGROUND" }
         return target == focused ? "FOUND_FOREGROUND" : "FOUND_BACKGROUND"
     }
+}
+
+func requireOwner(_ status: AXError, owner: pid_t, expected: pid_t) throws {
+    guard status == .success, owner > 0, owner == expected else { throw Outcome.identity }
 }
