@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Security
 
@@ -21,10 +22,12 @@ struct Request {
     let url: URL
     let title: String
     let open: Bool
+    let activate: Bool
 
     init(_ args: [String]) throws {
         open = args.first == "--open"
-        let fields = Array(args.dropFirst(open ? 1 : 0))
+        activate = args.first == "--activate"
+        let fields = Array(args.dropFirst(open || activate ? 1 : 0))
         guard fields.count == 3, fields[1] == "--title" else { throw Outcome.arguments }
         let raw = fields[0]
         let label = fields[2]
@@ -50,14 +53,27 @@ struct Request {
         return address.utf8.elementsEqual(url.absoluteString.utf8)
     }
 
+    func checkDocument(_ initial: String?, _ current: String?) throws {
+        if let initial, !accepts(initial) { throw Outcome.url }
+        if let current, !accepts(current) { throw Outcome.url }
+        guard (initial == nil) == (current == nil) else { throw Outcome.incomplete }
+    }
+
     func verify(areas: Int, page: String?, document: String?, landmark: String?, window: String?) throws {
         guard areas != 0 else { throw Outcome.web }
         guard areas == 1 else { throw Outcome.ambiguous }
         guard accepts(page), document == nil || accepts(document) else { throw Outcome.url }
         guard let landmark, landmark.utf8.elementsEqual(title.utf8) else { throw Outcome.title }
-        guard let window, [title, title + " - Google Chrome", title + " – Google Chrome"].contains(where: {
+        guard let window else { throw Outcome.window }
+        if [title, title + " - Google Chrome", title + " – Google Chrome"].contains(where: {
             window.utf8.elementsEqual($0.utf8)
-        }) else { throw Outcome.window }
+        }) { return }
+        // Chrome appends a profile label in multi-profile windows. Never emit it.
+        let prefix = title + " - Google Chrome - "
+        let suffix = window.dropFirst(prefix.count)
+        guard window.utf8.starts(with: prefix.utf8), (1...80).contains(suffix.utf8.count),
+              suffix.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || " _-.".unicodeScalars.contains($0) }),
+              suffix.contains(where: { $0.isLetter || $0.isNumber }) else { throw Outcome.window }
     }
 }
 
@@ -72,4 +88,15 @@ func inspectChildren(role: String, subrole: String?) throws -> Bool {
 func requireSignature(_ result: OSStatus) throws {
     if result == errSecCSStaticCodeChanged { throw Outcome.changed }
     if result != errSecSuccess { throw Outcome.identity }
+}
+
+
+func checkedChildren(_ list: CFArray, expected count: Int) throws -> [AXUIElement] {
+    guard (0...1024).contains(count), CFArrayGetCount(list) == count else { throw Outcome.incomplete }
+    return try (0..<count).map { index in
+        guard let pointer = CFArrayGetValueAtIndex(list, index) else { throw Outcome.incomplete }
+        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        guard CFGetTypeID(object) == AXUIElementGetTypeID() else { throw Outcome.incomplete }
+        return object as! AXUIElement
+    }
 }

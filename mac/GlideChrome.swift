@@ -35,14 +35,9 @@ private func children(_ node: Node) throws -> [Node] {
     guard status == .success, (0...1024).contains(count) else { throw Outcome.incomplete }
     if count == 0 { return [] }
     var list: CFArray?
-    guard AXUIElementCopyAttributeValues(node, key, 0, count, &list) == .success,
-          let list, CFArrayGetCount(list) == count else { throw Outcome.incomplete }
-    return try (0..<count).map { index in
-        guard let pointer = CFArrayGetValueAtIndex(list, index) else { throw Outcome.incomplete }
-        let object = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
-        guard CFGetTypeID(object) == AXUIElementGetTypeID() else { throw Outcome.incomplete }
-        return object as! Node
-    }
+    guard AXUIElementCopyAttributeValues(node, key, 0, count + 1, &list) == .success,
+          let list else { throw Outcome.incomplete }
+    return try checkedChildren(list, expected: count)
 }
 
 private struct Chrome {
@@ -117,7 +112,7 @@ private struct Chrome {
         let page = try address(area, "AXURL")
         guard request.accepts(page) else { throw Outcome.url }
         let current = try address(window, "AXDocument")
-        guard (document == nil) == (current == nil) else { throw Outcome.incomplete }
+        try request.checkDocument(document, current)
         try request.verify(areas: 1, page: page, document: current,
                            landmark: read(area, "AXTitle") as? String, window: read(window, "AXTitle") as? String)
         try validate()
@@ -135,6 +130,12 @@ enum GlideChrome {
         do {
             let request = try Request(Array(CommandLine.arguments.dropFirst()))
             let chrome = try Chrome.running()
+            if request.activate {
+                try chrome.validate(front: false)
+                guard let app = NSRunningApplication(processIdentifier: chrome.pid),
+                      app.launchDate == chrome.launch, app.activate(options: []) else { throw Outcome.focus }
+                try await Task.sleep(nanoseconds: 700_000_000)
+            }
             if request.open {
                 try await chrome.open(request.url)
                 try await Task.sleep(nanoseconds: 5_000_000_000)

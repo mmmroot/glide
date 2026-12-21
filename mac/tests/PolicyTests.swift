@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Security
 
@@ -14,7 +15,10 @@ enum Tests {
         let args = [url, "--title", "Game"]
         let request = try Request(args)
         let opening = try Request(["--open"] + args)
-        precondition(!request.open && opening.open)
+        let activating = try Request(["--activate"] + args)
+        precondition(!request.open && !request.activate && opening.open && !opening.activate)
+        precondition(activating.activate && !activating.open)
+        rejects(.arguments) { _ = try Request(["--activate", "--open"] + args) }
         for input in [[], [url], ["--other"] + args, args + ["extra"], [url, "--heading", "Game"],
                       [url, "--title", " "], [url, "--title", "Game\u{202e}"], [url, "--title", String(repeating: "a", count: 161)]] {
             rejects(.arguments) { _ = try Request(input) }
@@ -40,7 +44,7 @@ enum Tests {
         rejects(.window) { try check(1, url, nil, "Game", "Other") }
         let descend = try inspectChildren(role: "AXWebArea", subrole: nil)
         precondition(!descend)
-        for role in ["AXDialog", "AXSheet", "AXMenu", "AXPopover", "AXAlert"] {
+        for role in ["AXDialog", "AXSheet", "AXMenu", "AXPopover", "AXDrawer", "AXAlert"] {
             rejects(.interrupted) { _ = try inspectChildren(role: role, subrole: nil) }
         }
         for subrole in ["AXDialog", "AXSystemDialog", "AXApplicationAlert", "AXApplicationDialog",
@@ -48,7 +52,7 @@ enum Tests {
             rejects(.interrupted) { _ = try inspectChildren(role: "AXWindow", subrole: subrole) }
         }
         for suffix in ["", " – Google Chrome"] { try check(1, url, url, "Game", "Game" + suffix) }
-        for suffix in [" - Personal", " (Incognito)"] {
+        for suffix in [" - ", " - A\n", " (Incognito)"] {
             rejects(.window) { try check(1, url, nil, "Game", "Game - Google Chrome" + suffix) }
         }
         let latin = "https://example.org/K"
@@ -63,6 +67,21 @@ enum Tests {
         for bad in ["https://.example.org/", "https://example.org./", url + String(repeating: "a", count: 1025)] {
             rejects(.arguments) { _ = try Request([bad, "--title", "Game"]) }
         }
+        try check(1, url, url, "Game", "Game - Google Chrome - Personal")
+        try request.checkDocument(nil, nil)
+        try request.checkDocument(url, url)
+        rejects(.url) { try request.checkDocument(nil, "wrong") }
+        rejects(.incomplete) { try request.checkDocument(url, nil) }
+        rejects(.incomplete) { try request.checkDocument(nil, url) }
+        let wrong = ["test"] as CFArray
+        rejects(.incomplete) { _ = try checkedChildren(wrong, expected: 1) }
+        rejects(.incomplete) { _ = try checkedChildren(wrong, expected: 0) }
+        let nodes = try checkedChildren([] as CFArray, expected: 0)
+        precondition(nodes.isEmpty)
+        rejects(.title) { try exact.verify(areas: 1, page: latin, document: nil, landmark: "K", window: "Game") }
+        let k = try Request([latin, "--title", "K"])
+        rejects(.title) { try k.verify(areas: 1, page: latin, document: nil, landmark: "K", window: "K") }
+        rejects(.window) { try k.verify(areas: 1, page: latin, document: nil, landmark: "K", window: "K") }
         try requireSignature(errSecSuccess)
         rejects(.changed) { try requireSignature(errSecCSStaticCodeChanged) }
         rejects(.identity) { try requireSignature(errSecCSUnsigned) }
