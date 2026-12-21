@@ -95,6 +95,9 @@ def tunnel(conn, reader, writer, idle=90):
                     pending[fd] = pending[fd][sent:]
             except BlockingIOError:
                 continue
+            except OSError:
+                # A peer reset or Darwin ENOTCONN affects only this stream.
+                return
 
 
 def reply():
@@ -152,7 +155,11 @@ def serve():
         level, kind, data = control[0]
         require((level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS) and len(data) == 4)
         fd = array.array("i", data)[0]
-        pool.sendall(b"A")
+        try:
+            pool.sendall(b"A")
+        except OSError:
+            os.close(fd)
+            raise
     with socket.socket(fileno=fd) as client:
         signal.alarm(5)
         header = b""
@@ -216,6 +223,33 @@ def stop(process):
     process.stdout.close()
 
 
+def handle(child, allowed):
+    try:
+        broker(child, allowed)
+    except (ConnectionError, TimeoutError):
+        pass
+    finally:
+        child.stdin.close()
+    try:
+        require(child.wait(timeout=6) == 0)
+    except subprocess.TimeoutExpired:
+        # The client may still be idle. The owner stops this worker in finally.
+        return
+
+
+def ready(stream, stopping):
+    data = b""
+    deadline = time.monotonic() + 12
+    while not stopping() and time.monotonic() < deadline:
+        if select.select([stream], [], [], 0.25)[0]:
+            block = os.read(stream.fileno(), 6 - len(data))
+            require(block)
+            data += block
+            if len(data) == 6:
+                return data == b"READY\n" and not stopping()
+    return False
+
+
 def host(tart, allowed):
     require(allowed and all(domain(name) for name in allowed))
     done = threading.Event()
@@ -233,18 +267,13 @@ def host(tart, allowed):
 
     def loop():
         for _ in range(48):
-            if done.is_set():
-                return
-            child = execute(tart, "worker")
             with lock:
+                if stopping or done.is_set():
+                    return
+                child = execute(tart, "worker")
                 active.add(child)
             try:
-                try:
-                    broker(child, allowed)
-                except (ConnectionError, TimeoutError):
-                    continue
-                if child.wait(timeout=6) != 0:
-                    done.set()
+                handle(child, allowed)
             except Exception:
                 done.set()
             finally:
@@ -253,7 +282,7 @@ def host(tart, allowed):
                 stop(child)
 
     try:
-        require(server.stdout.readline(8) == b"READY\n")
+        require(ready(server.stdout, lambda: stopping))
         workers = [threading.Thread(target=loop, daemon=True) for _ in range(WORKERS)]
         for thread in workers:
             thread.start()
@@ -262,7 +291,8 @@ def host(tart, allowed):
         while not stopping and not done.wait(1) and time.monotonic() < end:
             require(server.poll() is None and any(t.is_alive() for t in workers))
     finally:
-        done.set()
+        with lock:
+            done.set()
         stop(server)
         with lock:
             for process in active:

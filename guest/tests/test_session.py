@@ -60,9 +60,9 @@ class Controls(unittest.TestCase):
         self.assertEqual(guest.call_count, 2)
 
     def test_observer_status(self):
-        for code, result in [(2, b"MISMATCH\n"), (1, b"bad"), (1, b"MISMATCH\n")]:
+        for code, result in [(2, b"MISMATCH\n"), (1, b"bad"), (1, b"MISMATCH\nextra"), (1, b"MISMATCH\n")]:
             command = Mock(side_effect=subprocess.CalledProcessError(code, "test", output=result))
-            expected = session.Mismatch if code == 1 and result.startswith(b"MISMATCH") else subprocess.CalledProcessError
+            expected = session.Mismatch if code == 1 and result == b"MISMATCH\n" else subprocess.CalledProcessError
             with self.assertRaises(expected):
                 session.observe(command, "url", "heading")
         with self.assertRaises(ValueError):

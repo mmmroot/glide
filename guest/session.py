@@ -89,7 +89,8 @@ def machine(tart, name):
                 try:
                     process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
                     process.wait(timeout=10)
         finally:
             if cloned:

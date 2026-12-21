@@ -68,6 +68,27 @@ class Checks(unittest.TestCase):
 
             server = start("bridge.PORT=%d; bridge.listener()" % port)
             self.assertEqual(server.stdout.readline(), b"READY\n")
+            for ack in (b"", b"X"):
+                with socket.socket(socket.AF_UNIX) as stalled:
+                    stalled.connect(os.path.join(root, bridge.SOCKET))
+                    with socket.create_connection(("127.0.0.1", port), timeout=4) as rejected:
+                        stalled.settimeout(4)
+                        marker, fds, _, _ = socket.recv_fds(stalled, 1, 1)
+                        for fd in fds:
+                            os.close(fd)
+                        self.assertEqual(marker, b"G")
+                        if ack:
+                            stalled.sendall(ack)
+                        stalled.shutdown(socket.SHUT_WR)
+                        self.assertEqual(rejected.recv(1), b"")
+            for header in [b"", b"x" * 8193]:
+                worker = start("bridge.guest()")
+                with socket.create_connection(("127.0.0.1", port), timeout=4) as bad:
+                    bad.sendall(header)
+                    bad.shutdown(socket.SHUT_WR)
+                    if header:
+                        self.assertIn(b"403", bad.recv(100))
+                    self.assertEqual(worker.wait(5), 0)
             workers = []
             for i in range(3):
                 worker = start("bridge.guest()")
@@ -162,3 +183,40 @@ class HostTransport(unittest.TestCase):
         for header in [b"Upgrade", b"Authorization", b"Proxy-Authorization", b"Cookie", b"Tab\t"]:
             with self.assertRaises(ValueError):
                 bridge.parse(GOOD.replace(b"Host", header + b": value\r\nHost"))
+
+    def test_no_and_short_reply(self):
+        for fragments in [[b"N", b"O\n"], [b"O", b""]]:
+            with patch("os.read", side_effect=fragments):
+                self.assertFalse(bridge.reply())
+
+    def test_shutdown_not_connected(self):
+        import errno
+        from unittest.mock import Mock
+        conn = Mock()
+        conn.fileno.return_value = 10
+        conn.shutdown.side_effect = OSError(errno.ENOTCONN, "reset")
+        reader, writer = Mock(), Mock()
+        reader.fileno.return_value, writer.fileno.return_value = 11, 12
+        with patch("os.set_blocking"), patch("select.select", return_value=([11], [], [])), \
+                patch("os.read", return_value=b""):
+            bridge.tunnel(conn, reader, writer)
+        conn.shutdown.assert_called_once_with(socket.SHUT_WR)
+
+    def test_check_guest_exit_even_on_broken_pipe(self):
+        from unittest.mock import Mock
+        child = Mock()
+        child.wait.return_value = 1
+        with patch("bridge.broker", side_effect=BrokenPipeError), self.assertRaises(ValueError):
+            bridge.handle(child, {"example.org"})
+        child.stdin.close.assert_called_once()
+        child.wait.assert_called_once()
+        child.wait.side_effect = subprocess.TimeoutExpired("test", 6)
+        with patch("bridge.broker"):
+            bridge.handle(child, {"example.org"})
+
+    def test_interrupted_ready(self):
+        self.assertFalse(bridge.ready(None, lambda: True))
+        rd, wr = os.pipe()
+        with os.fdopen(rd, "rb") as stream, os.fdopen(wr, "wb", 0) as source:
+            source.write(b"READY\n")
+            self.assertTrue(bridge.ready(stream, lambda: False))

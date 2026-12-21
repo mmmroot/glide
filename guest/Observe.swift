@@ -122,8 +122,11 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
             for key in ["AXTitle", "AXDescription"] {
                 if let label = try attribute(node, key) as? String, !label.isEmpty { labels.insert(label) }
             }
-            if items.count == 1, try attribute(items[0], "AXRole") as? String == "AXStaticText",
-               let text = try attribute(items[0], "AXValue") as? String { labels.insert(text) }
+            if !items.isEmpty {
+                guard items.count == 1, try attribute(items[0], "AXRole") as? String == "AXStaticText",
+                      let text = try attribute(items[0], "AXValue") as? String else { throw Stop.unavailable }
+                labels.insert(text)
+            }
             result.heading(Array(labels))
         }
         try check(seen.count + stack.count + items.count <= 5000)
