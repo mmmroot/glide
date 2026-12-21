@@ -73,6 +73,11 @@ func supportedHeadingChildren(count: Int, role: String?, text: String?) -> Bool 
     count == 0 || (count == 1 && role == "AXStaticText" && text != nil)
 }
 
-func isDesktopWidget(_ frame: CGRect, _ background: [CGRect]) -> Bool {
-    !frame.isEmpty && background.filter { $0 == frame }.count == 1
+func consumeWidget(_ frame: CGRect, _ background: inout [CGRect], _ screen: CGRect) -> Bool {
+    guard !frame.isNull, !frame.isInfinite, frame.size.width > 0, frame.size.height > 0,
+          screen.contains(frame), frame != screen,
+          let index = background.firstIndex(of: frame), background.lastIndex(of: frame) == index
+    else { return false }
+    background.remove(at: index)
+    return true
 }

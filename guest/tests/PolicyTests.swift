@@ -69,9 +69,20 @@ enum PolicyTests {
         precondition(isEmptyContainer("AXGroup", "AXHostingView"))
         precondition(!isEmptyContainer("AXGroup", "AXNotificationCenterAlert"))
         precondition(!isEmptyContainer("AXButton", nil))
-        precondition(isDesktopWidget(frame, [frame]))
-        precondition(!isDesktopWidget(frame, [other]))
-        precondition(!isDesktopWidget(frame, [frame, frame]))
+        let screen = CGRect(x: 0, y: 0, width: 800, height: 600)
+        var available = [frame]
+        precondition(consumeWidget(frame, &available, screen))
+        precondition(!consumeWidget(frame, &available, screen))
+        available = [other]
+        precondition(!consumeWidget(frame, &available, screen))
+        available = [frame, frame]
+        precondition(!consumeWidget(frame, &available, screen))
+        for invalid in [CGRect.zero, .null, .infinite, screen,
+                        CGRect(x: 0, y: 0, width: -1, height: 4), CGRect(x: 0, y: 0, width: 3, height: 0)] {
+            available = [invalid]
+            precondition(!consumeWidget(invalid, &available, screen))
+        }
+        precondition(!supportedHeadingChildren(count: -1, role: nil, text: nil))
         precondition(supportedHeadingChildren(count: 0, role: nil, text: nil))
         precondition(supportedHeadingChildren(count: 1, role: "AXStaticText", text: "A"))
         precondition(!supportedHeadingChildren(count: 2, role: "AXStaticText", text: "A"))

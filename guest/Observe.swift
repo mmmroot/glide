@@ -77,27 +77,39 @@ private func checkSystemPlane(_ service: AXUIElement, _ identifier: String, _ ba
     // Notification Center also owns desktop widgets. Inspect the system dialog
     // for alerts before inspecting container emptiness. Never dismiss an alert.
     try check(windows.count <= 16)
-    var budget = 100
+    var available = background
+    var containers = [AXUIElement]()
+    var dialogs = [AXUIElement]()
+    var widgets = [AXUIElement]()
     for window in windows {
-        let subrole = try attribute(window, "AXSubrole") as? String
-        if subrole == "AXNotificationCenterAlert" { throw Interruption.alert }
-        if subrole == "AXUnknown" {
-            try check(try isDesktopWidget(boundsOf(window), background))
-            continue
+        switch try attribute(window, "AXSubrole") as? String {
+        case "AXNotificationCenterAlert": throw Interruption.alert
+        case "AXUnknown": widgets.append(window)
+        case "AXSystemDialog": dialogs.append(window)
+        default: throw Stop(line: #line)
         }
-        try check(subrole == "AXSystemDialog")
-        try emptyAttributes(window)
-        var remaining = try children(window)
+    }
+    for dialog in dialogs {
+        var remaining = try children(dialog)
         while let item = remaining.popLast() {
-            budget -= 1
-            try check(budget >= 0)
-            let role = try attribute(item, "AXRole") as? String
+            try check(containers.count + remaining.count < 100)
             let sub = try attribute(item, "AXSubrole") as? String
             if sub == "AXNotificationCenterAlert" { throw Interruption.alert }
-            try check(isEmptyContainer(role, sub))
-            try emptyAttributes(item)
-            remaining += try children(item)
+            containers.append(item)
+            let role = try attribute(item, "AXRole") as? String
+            if role == "AXGroup" || role == "AXScrollArea" {
+                remaining += try children(item)
+            }
         }
+    }
+    for item in containers {
+        try check(try isEmptyContainer(attribute(item, "AXRole") as? String,
+                                       attribute(item, "AXSubrole") as? String))
+        try emptyAttributes(item)
+    }
+    for dialog in dialogs { try emptyAttributes(dialog) }
+    for widget in widgets {
+        try check(try consumeWidget(boundsOf(widget), &available, CGDisplayBounds(CGMainDisplayID())))
     }
 }
 
@@ -133,11 +145,13 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
             let app = identifier == "com.apple.dock" ? "Dock" : "NotificationCenter"
             try check(path == "/System/Library/CoreServices/\(app).app")
             try verifyApple(owner, identifier)
-            let background = windows.compactMap { info -> CGRect? in
-                guard info[kCGWindowOwnerPID as String] as? pid_t == owner,
-                      let level = info[kCGWindowLayer as String] as? Int, level < 0,
-                      let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
-                return CGRect(dictionaryRepresentation: bounds)
+            let background = try windows.compactMap { info -> CGRect? in
+                guard let candidate = info[kCGWindowOwnerPID as String] as? pid_t else { throw Stop(line: #line) }
+                guard candidate == owner else { return nil }
+                guard let level = info[kCGWindowLayer as String] as? Int,
+                      let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                      let rectangle = CGRect(dictionaryRepresentation: bounds) else { throw Stop(line: #line) }
+                return level < 0 ? rectangle : nil
             }
             try checkSystemPlane(AXUIElementCreateApplication(owner), identifier, background)
             continue
@@ -187,6 +201,7 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
             for key in ["AXTitle", "AXDescription"] {
                 if let label = try attribute(node, key) as? String, !label.isEmpty { labels.insert(label) }
             }
+            try check(items.count <= 1)
             let child = items.first
             let childRole = try child.flatMap { try attribute($0, "AXRole") as? String }
             let text = childRole == "AXStaticText" ? try child.flatMap { try attribute($0, "AXValue") as? String } : nil
