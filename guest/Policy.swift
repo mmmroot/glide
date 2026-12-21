@@ -52,3 +52,19 @@ struct Evidence {
 func unobstructed(_ frame: CGRect, candidate: CGRect, above: [CGRect]) -> Bool {
     !frame.isEmpty && frame == candidate && !above.contains { $0.intersects(frame) }
 }
+
+// Tahoe's two compositor surfaces cover the display even with no UI presented.
+func isSystemPlane(_ bundle: String, _ layer: Int, _ bounds: CGRect, _ screen: CGRect) -> Bool {
+    bounds == screen && ((layer == 20 && bundle == "com.apple.dock")
+        || (layer == 21 && bundle == "com.apple.notificationcenterui"))
+}
+
+func isEmptyContainer(_ role: String?, _ subrole: String?) -> Bool {
+    (role == "AXGroup" || role == "AXScrollArea") && (subrole == nil || subrole == "AXHostingView")
+}
+
+func isSafariPath(_ path: String) -> Bool {
+    ["/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+     "/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app",
+     "/System/Cryptexes/App/Applications/Safari.app"].contains(path)
+}

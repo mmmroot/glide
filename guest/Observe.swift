@@ -3,10 +3,12 @@ import ApplicationServices
 import Security
 
 // Independent read-only Glide entry point. Do not link the action engine or model clients.
-private enum Stop: Error { case unavailable }
+private enum Interruption: Error { case alert }
 
-private func check(_ condition: Bool) throws {
-    if !condition { throw Stop.unavailable }
+private struct Stop: Error { let line: Int }
+
+private func check(_ condition: Bool, line: Int = #line) throws {
+    if !condition { throw Stop(line: line) }
 }
 
 private func attribute(_ node: AXUIElement, _ key: String) throws -> CFTypeRef? {
@@ -14,7 +16,7 @@ private func attribute(_ node: AXUIElement, _ key: String) throws -> CFTypeRef? 
     switch AXUIElementCopyAttributeValue(node, key as CFString, &value) {
     case .success: return value
     case .noValue, .attributeUnsupported: return nil
-    default: throw Stop.unavailable
+    default: throw Stop(line: #line)
     }
 }
 
@@ -22,7 +24,7 @@ private func location(_ node: AXUIElement, _ key: String) throws -> String {
     let value = try attribute(node, key)
     if let url = value as? URL { return url.absoluteString }
     if let text = value as? String { return text }
-    throw Stop.unavailable
+    throw Stop(line: #line)
 }
 
 private func children(_ node: AXUIElement, _ key: String = "AXChildren") throws -> [AXUIElement] {
@@ -33,7 +35,7 @@ private func children(_ node: AXUIElement, _ key: String = "AXChildren") throws 
     if count == 0 { return [] }
     var list: CFArray?
     try check(AXUIElementCopyAttributeValues(node, key as CFString, 0, count, &list) == .success)
-    guard let elements = list as? [AXUIElement], elements.count == count else { throw Stop.unavailable }
+    guard let elements = list as? [AXUIElement], elements.count == count else { throw Stop(line: #line) }
     return elements
 }
 
@@ -42,8 +44,8 @@ private func safari() throws -> pid_t {
     guard apps.count == 1, let app = apps.first, !app.isHidden, !app.isTerminated,
           app.processIdentifier == NSWorkspace.shared.frontmostApplication?.processIdentifier,
           let path = app.bundleURL?.resolvingSymlinksInPath().path,
-          ["/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app",
-           "/System/Cryptexes/App/Applications/Safari.app"].contains(path) else { throw Stop.unavailable }
+          ["/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", "/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app",
+           "/System/Cryptexes/App/Applications/Safari.app"].contains(path) else { throw Stop(line: #line) }
     var code: SecCode?
     var requirement: SecRequirement?
     let flags = SecCSFlags()
@@ -51,9 +53,36 @@ private func safari() throws -> pid_t {
                                               flags, &code) == errSecSuccess)
     try check(SecRequirementCreateWithString("anchor apple and identifier \"com.apple.Safari\"" as CFString,
                                               flags, &requirement) == errSecSuccess)
-    guard let code, let requirement else { throw Stop.unavailable }
+    guard let code, let requirement else { throw Stop(line: #line) }
     try check(SecCodeCheckValidity(code, flags, requirement) == errSecSuccess)
     return app.processIdentifier
+}
+
+private func checkSystemPlane(_ service: AXUIElement, _ identifier: String) throws {
+    let windows = try children(service, "AXWindows")
+    if identifier == "com.apple.dock" {
+        try check(windows.isEmpty)
+        return
+    }
+    // Notification Center also owns desktop widgets. Inspect the system dialog
+    // by role only. Never read the notification contents or dismiss an alert.
+    try check(windows.count <= 16)
+    var budget = 100
+    for window in windows {
+        let subrole = try attribute(window, "AXSubrole") as? String
+        if subrole == "AXUnknown" { continue }
+        try check(subrole == "AXSystemDialog")
+        var remaining = try children(window)
+        while let item = remaining.popLast() {
+            budget -= 1
+            try check(budget >= 0)
+            let role = try attribute(item, "AXRole") as? String
+            let sub = try attribute(item, "AXSubrole") as? String
+            if sub == "AXNotificationCenterAlert" { throw Interruption.alert }
+            try check(isEmptyContainer(role, sub))
+            remaining += try children(item)
+        }
+    }
 }
 
 private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
@@ -63,23 +92,31 @@ private func checkCover(_ pid: pid_t, _ window: AXUIElement) throws {
           let dimensions = try attribute(window, "AXSize"),
           CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID(),
           AXValueGetValue(position as! AXValue, .cgPoint, &point),
-          AXValueGetValue(dimensions as! AXValue, .cgSize, &size) else { throw Stop.unavailable }
+          AXValueGetValue(dimensions as! AXValue, .cgSize, &size) else { throw Stop(line: #line) }
     let frame = CGRect(origin: point, size: size)
     guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                  kCGNullWindowID) as? [[String: Any]] else { throw Stop.unavailable }
+                                                  kCGNullWindowID) as? [[String: Any]] else { throw Stop(line: #line) }
     var above = [CGRect]()
     for row in windows {
         guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: bounds),
               let layer = row[kCGWindowLayer as String] as? Int,
-              let owner = row[kCGWindowOwnerPID as String] as? pid_t else { throw Stop.unavailable }
+              let owner = row[kCGWindowOwnerPID as String] as? pid_t else { throw Stop(line: #line) }
         if layer == 0 && owner == pid {
             try check(unobstructed(frame, candidate: rect, above: above))
             return
         }
+        if let system = NSRunningApplication(processIdentifier: owner),
+           let identifier = system.bundleIdentifier, let path = system.bundleURL?.path,
+           path.hasPrefix("/System/Library/CoreServices/"),
+           isSystemPlane(identifier, layer, rect, CGDisplayBounds(CGMainDisplayID())) {
+            let service = AXUIElementCreateApplication(owner)
+            try checkSystemPlane(service, identifier)
+            continue
+        }
         if layer >= 0 && rect.width > 1 && rect.height > 1 { above.append(rect) }
     }
-    throw Stop.unavailable
+    throw Stop(line: #line)
 }
 
 private struct Snapshot {
@@ -106,7 +143,7 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
     var seen = Set<AXUIElement>()
     while let (node, depth, insidePage) = stack.popLast() {
         try check(depth <= 80 && seen.count < 5000 && seen.insert(node).inserted)
-        guard let role = try attribute(node, "AXRole") as? String else { throw Stop.unavailable }
+        guard let role = try attribute(node, "AXRole") as? String else { throw Stop(line: #line) }
         let subrole = try attribute(node, "AXSubrole") as? String
         guard result.inspect(role, subrole, insidePage: insidePage) else {
             try check(!result.blocked)
@@ -124,7 +161,7 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
             }
             if !items.isEmpty {
                 guard items.count == 1, try attribute(items[0], "AXRole") as? String == "AXStaticText",
-                      let text = try attribute(items[0], "AXValue") as? String else { throw Stop.unavailable }
+                      let text = try attribute(items[0], "AXValue") as? String else { throw Stop(line: #line) }
                 labels.insert(text)
             }
             result.heading(Array(labels))
@@ -132,7 +169,7 @@ private func snapshot(_ pid: pid_t) throws -> Snapshot {
         try check(seen.count + stack.count + items.count <= 5000)
         stack.append(contentsOf: items.map { ($0, depth + 1, insidePage || role == "AXWebArea") })
     }
-    guard let page else { throw Stop.unavailable }
+    guard let page else { throw Stop(line: #line) }
     try check(try safari() == pid)
     try checkCover(pid, window)
     return Snapshot(window: window, page: page, evidence: result)
@@ -149,7 +186,7 @@ enum Observe {
               String(cString: hardware).hasPrefix("VirtualMac"), AXIsProcessTrusted(),
               CommandLine.arguments.count == 3,
               let target = Target(CommandLine.arguments[1], CommandLine.arguments[2]) else {
-            print("BLOCKED"); exit(2)
+            print("BLOCKED PREFLIGHT"); exit(2)
         }
         do {
             let pid = try safari()
@@ -160,6 +197,10 @@ enum Observe {
                 print("MISMATCH"); exit(1)
             }
             print("VIEWED")
+        } catch Interruption.alert {
+            print("BLOCKED ALERT"); exit(2)
+        } catch let failure as Stop {
+            print("BLOCKED L\(failure.line)"); exit(2)
         } catch {
             print("BLOCKED"); exit(2)
         }

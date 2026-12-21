@@ -59,6 +59,16 @@ enum PolicyTests {
                      String(repeating: "a.", count: 130) + "org"] {
             precondition(Target("https://\(host)/", "Test") == nil)
         }
+        precondition(isSafariPath("/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"))
+        precondition(!isSafariPath("/tmp/Safari.app"))
+        let nc = "com.apple.notificationcenterui"
+        precondition(isSystemPlane(nc, 21, frame, frame))
+        precondition(!isSystemPlane(nc, 21, other, frame))
+        precondition(!isSystemPlane(nc, 20, frame, frame))
+        precondition(!isSystemPlane("other", 21, frame, frame))
+        precondition(isEmptyContainer("AXGroup", "AXHostingView"))
+        precondition(!isEmptyContainer("AXGroup", "AXNotificationCenterAlert"))
+        precondition(!isEmptyContainer("AXButton", nil))
         print("Observation policy passed")
     }
 }

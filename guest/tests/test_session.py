@@ -59,6 +59,14 @@ class Controls(unittest.TestCase):
             session.stage(guest, Path("/unused"))
         self.assertEqual(guest.call_count, 2)
 
+    @patch("builtins.print")
+    def test_only_fixed_observer_diagnostics(self, output):
+        for raw in [b"BLOCKED private\n", b"BLOCKED L2\nprivate", b"BLOCKED L42\n"]:
+            command = Mock(side_effect=subprocess.CalledProcessError(2, "test", output=raw))
+            with self.assertRaises(subprocess.CalledProcessError):
+                session.observe(command, "url", "heading")
+        output.assert_called_once_with("BLOCKED L42", flush=True)
+
     def test_observer_status(self):
         for code, result in [(2, b"MISMATCH\n"), (1, b"bad"), (1, b"MISMATCH\nextra"), (1, b"MISMATCH\n")]:
             command = Mock(side_effect=subprocess.CalledProcessError(code, "test", output=result))

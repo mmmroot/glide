@@ -65,7 +65,7 @@ def machine(tart, name):
                     except OSError:
                         return
             threading.Thread(target=discard, daemon=True).start()
-            for delay in [3, 6, 9, 12, 15, 20, 25]:
+            for delay in [3, 6, 9, 12, 15, 20, 25, 30, 35, 40]:
                 time.sleep(delay)
                 require(process.poll() is None)
                 try:
@@ -109,6 +109,8 @@ def observe(guest, url, heading):
     except subprocess.CalledProcessError as error:
         if error.returncode == 1 and error.stdout == b"MISMATCH\n":
             raise Mismatch from None
+        if error.returncode == 2 and re.fullmatch(rb"BLOCKED (?:L[0-9]{1,4}|PREFLIGHT|ALERT)\n", error.stdout or b""):
+            print(error.stdout.decode("ascii").strip(), flush=True)
         raise
     require(result == b"VIEWED\n")
 
