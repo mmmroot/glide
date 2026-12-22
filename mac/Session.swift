@@ -99,10 +99,10 @@ func asked<T>(on loop: CFRunLoop, within limit: TimeInterval, _ ask: @escaping (
     return answer.value
 }
 
-// How a send ended. No completion in time is the step's time running out; a completion with an error means the
-// connection is gone, whether or not the reading side has heard of it yet.
+// How a send ended. An error means the connection is gone, whether or not the reading side has heard of it yet,
+// and also when it arrives just after the wait for it ended. No completion in time is the step's time running out.
 func sendOutcome(completed: Bool, failed: Bool) -> Outcome? {
-    !completed ? .incomplete : failed ? .identity : nil
+    failed ? .identity : !completed ? .incomplete : nil
 }
 
 func validatedInstance<T>(among candidates: [T], _ isValidated: (T) -> Bool) throws -> T {

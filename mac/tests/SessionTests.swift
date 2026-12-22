@@ -1210,7 +1210,7 @@ func watchChecks() {
         expect(session.run("quit") == ["DONE 4 CHROME_UNAVAILABLE"] && browser.refused == 1)
     }
     // How a send ended.
-    expect(sendOutcome(completed: false, failed: false) == .incomplete && sendOutcome(completed: false, failed: true) == .incomplete)
+    expect(sendOutcome(completed: false, failed: false) == .incomplete && sendOutcome(completed: false, failed: true) == .identity)
     expect(sendOutcome(completed: true, failed: true) == .identity && sendOutcome(completed: true, failed: false) == nil)
     // Nothing is owed in an ordinary session, a window found between commands is.
     do {
