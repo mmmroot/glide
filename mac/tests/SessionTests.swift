@@ -254,6 +254,16 @@ func sessionChecks() throws {
         rejects(.incomplete) { _ = try link.call(.targets, until: 1) }
         expect(browser.sent.isEmpty)
         clock = 0
+        // The same while answering a prompt: no answer goes out late, and none is reported.
+        link.managed = ["s-T1"]
+        browser.hooks["Target.getTargets"] = { _, _ in clock = 2 }
+        browser.events["Target.getTargets"] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "alert"]]]
+        rejects(.incomplete) { _ = try link.call(.targets, until: 1) }
+        expect(browser.sent.count == 1 && link.notes.isEmpty)
+        browser.hooks = [:]
+        browser.queue = []
+        link.managed = []
+        clock = 0
         browser.fail = ["Target.getTargets"]
         rejects(.incomplete) { _ = try link.call(.targets, until: 1) }
         browser.fail = []
@@ -418,9 +428,10 @@ func sessionChecks() throws {
         }
     }
     // The same proof is repeated immediately before the first input frame.
-    // Before anything is prepared (call 2) and again as the last exchange before the input (call 3).
-    for command in ["click h1 1", "type h1 2 hello", "key h1 Enter"] {
-        for moment in [2, 3] {
+    // Right after each step that runs page script, and again as the last exchange before the input.
+    for (command, moments, script) in [("click h1 1", [2, 3], "DOM.scrollIntoViewIfNeeded"), ("type h1 2 hello", [2, 3], "DOM.focus"),
+                                       ("key h1 Enter", [2], "")] {
+        for moment in moments {
             let (browser, _, session) = held()
             var calls = 0
             browser.hooks["Target.getTargets"] = { browser, _ in
@@ -428,8 +439,9 @@ func sessionChecks() throws {
                 if calls == moment { browser.pages["T1"]?.url = "https://other.example/" }
             }
             expect(session.run(command) == ["DONE 3 LEFT_SITE"])
-            expect(browser.count("Input.") == 0 && browser.count("DOM.focus") == (moment == 3 && command.hasPrefix("type") ? 1 : 0))
-            if moment == 3 { expect(browser.sent.last?.method == "Target.getTargets") }
+            expect(browser.count("Input.") == 0 && browser.sent.last?.method == "Target.getTargets")
+            // Nothing of the other page is read: after the step that ran script comes only the tab list.
+            if moment == 2, !script.isEmpty { expect(browser.names().suffix(2) == [script, "Target.getTargets"]) }
         }
     }
 
@@ -457,9 +469,9 @@ func sessionChecks() throws {
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
         expect(Array(browser.names(from: start).prefix(14)) == [
-            "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.describeNode",
-            "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
-            "DOM.getNodeForLocation", "Target.getTargets", "Target.getTargets",
+            "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getFullAXTree",
+            "DOM.describeNode", "DOM.describeNode", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
+            "DOM.getNodeForLocation", "Target.getTargets",
             "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
         expect(mouse.map { $0.params["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
@@ -584,6 +596,27 @@ func sessionChecks() throws {
         browser.nodes[1]["ignored"] = true
         expect(session.run("click h1 1") == ["DONE 4 STALE"])
     }
+    // A window opened by the scroll step is dealt with at once, however the click would have ended.
+    for ending in ["clicked", "stale", "newtab", "refused", "covered", "unscrollable", "late"] {
+        let (browser, seat, session) = held()
+        switch ending {
+        case "stale": browser.nodes[1]["name"] = ["value": "Other"]
+        case "newtab": browser.dom[7] = element("A", 7, ["target", "_blank"])
+        case "refused": browser.dom[7] = element("BUTTON", 7, ["formtarget", "_blank"])
+        case "covered": browser.hit = 999
+        case "unscrollable": browser.fail = ["DOM.scrollIntoViewIfNeeded"]
+        default: break
+        }
+        browser.hooks["DOM.scrollIntoViewIfNeeded"] = { browser, _ in
+            browser.order.append("P1")
+            browser.pages["P1"] = ("https://ads.example/", "T1")
+            seat.front = 45
+            if ending == "late" { seat.clock += 20 }
+        }
+        expect(session.run("click h1 1") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
+        expect(browser.count("Input.") == 0 && browser.count("Target.createTarget") == 0 && browser.count("Accessibility.") == 1)
+        expect(browser.pages["P1"] == nil && seat.activated == [900] && session.over)
+    }
     // The walk must end at the page itself: a loose branch or a parent that is not a name refuses.
     for trick in ["detached", "numeric"] {
         let (browser, _, session) = held()
@@ -623,7 +656,7 @@ func sessionChecks() throws {
         let start = browser.sent.count
         expect(session.run("type h1 2 hello  wide world") == ["TYPED", "DONE 3 OK"])
         expect(Array(browser.names(from: start).prefix(11)) == [
-            "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets", "DOM.focus",
+            "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "Target.getTargets",
             "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets",
             "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.insertText"])
         expect(browser.last("Input.insertText")?["text"] as? String == "hello  wide world")
@@ -686,6 +719,64 @@ func sessionChecks() throws {
         }
         expect(session.run("type h1 2 hello") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
         expect(browser.count("Input.") == 0 && browser.pages["P1"] == nil && seat.activated == [900] && session.over)
+    }
+
+    // The same when the focus step itself fails after using up the command's time.
+    do {
+        let (browser, seat, session) = held()
+        browser.fail = ["DOM.focus"]
+        browser.hooks["DOM.focus"] = { browser, _ in
+            browser.order.append("P1")
+            browser.pages["P1"] = ("https://ads.example/", "T1")
+            seat.front = 45
+            seat.clock += 20
+        }
+        expect(session.run("type h1 2 hello") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
+        expect(browser.pages["P1"] == nil && seat.activated == [900] && browser.count("Input.") == 0)
+    }
+    // A step that fails without opening anything is reported as its own failure, and nothing is typed or clicked.
+    for (command, step) in [("type h1 2 hello", "DOM.focus"), ("click h1 1", "DOM.scrollIntoViewIfNeeded"),
+                            ("click h1 1", "Input.dispatchMouseEvent"), ("key h1 Enter", "Input.dispatchKeyEvent")] {
+        let (browser, seat, session) = held()
+        browser.fail = [step]
+        expect(session.run(command) == ["DONE 3 INCOMPLETE"] && !session.over)
+        expect(browser.count("Input.") == (step.hasPrefix("Input.") ? 1 : 0) && seat.activated.isEmpty)
+    }
+    // An input that uses up the command's time and opens a window still gets that window closed.
+    do {
+        let (browser, seat, session) = held()
+        browser.hooks["Input.dispatchMouseEvent"] = { browser, _ in
+            guard browser.pages["P1"] == nil, browser.count("Input.") == 1 else { return }
+            browser.order.append("P1")
+            browser.pages["P1"] = ("https://ads.example/", "T1")
+            seat.front = 45
+            seat.clock += 20
+        }
+        expect(session.run("click h1 1") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
+        expect(browser.pages["P1"] == nil && seat.activated == [900])
+    }
+    // The owner switching to Chrome during a command, with no new tab, is not the page's doing.
+    for step in ["DOM.scrollIntoViewIfNeeded", "Input.dispatchMouseEvent"] {
+        let (browser, seat, session) = held()
+        browser.hooks[step] = { _, _ in seat.front = 45 }
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"] && seat.activated.isEmpty && !session.over)
+    }
+    // Nor is the owner's own new tab early in a command followed by their switch to Chrome later in it.
+    do {
+        let (browser, seat, session) = held()
+        browser.hooks["DOM.scrollIntoViewIfNeeded"] = { browser, _ in
+            browser.order.append("O1")
+            browser.pages["O1"] = ("https://mail.example/", nil)
+        }
+        browser.hooks["Input.dispatchMouseEvent"] = { _, _ in seat.front = 45 }
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"] && seat.activated.isEmpty && browser.pages["O1"] != nil)
+    }
+    // A closed connection during such a step is reported as that, not as the step's own failure.
+    do {
+        let (browser, _, session) = held()
+        browser.fail = ["DOM.focus"]
+        browser.hooks["Target.getTargets"] = { browser, _ in if browser.count("DOM.focus") == 1 { browser.closed = true } }
+        expect(session.run("type h1 2 hello") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over)
     }
 
     // key: a fixed table.
