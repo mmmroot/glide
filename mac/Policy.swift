@@ -20,6 +20,14 @@ enum Outcome: String, Error {
     case automation = "AUTOMATION_UNAVAILABLE"
     case moved = "TABS_CHANGED"
     case gone = "TAB_GONE"
+    case debugging = "DEBUGGING_UNAVAILABLE"
+    case leftSite = "LEFT_SITE"
+    case stale = "STALE"
+    case obscured = "OBSCURED"
+    case opensTab = "OPENS_TAB"
+    case protectedField = "PROTECTED_FIELD"
+    case notEditable = "NOT_EDITABLE"
+    case focusTaken = "FOCUS_TAKEN"
 }
 
 // One grammar for every route: a public HTTPS page with no query, fragment, port or userinfo.
@@ -142,9 +150,13 @@ enum Command {
     case tabs(URL)
     case tab(TabRef, URL)
     case observe(Request)
+    case session
 
     init(_ args: [String]) throws {
         switch args.first {
+        case "session":
+            guard args.count == 1 else { throw Outcome.arguments }
+            self = .session
         case "tabs":
             guard args.count == 2 else { throw Outcome.arguments }
             self = .tabs(try publicAddress(args[1]))
@@ -155,10 +167,11 @@ enum Command {
         }
     }
 
-    var url: URL {
+    var url: URL? {
         switch self {
         case let .tabs(url), let .tab(_, url): return url
         case let .observe(request): return request.url
+        case .session: return nil
         }
     }
 }

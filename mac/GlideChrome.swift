@@ -175,6 +175,130 @@ private struct Chrome {
     }
 }
 
+// The session route's connection: loopback only, no proxy, replies queued by one reader.
+private final class Socket: Wire {
+    private let task: URLSessionWebSocketTask
+    private let lock = NSLock()
+    private let arrived = DispatchSemaphore(value: 0)
+    private var inbox = [String?]()
+
+    init(port: Int, path: String) throws {
+        guard let url = URL(string: "ws://127.0.0.1:\(port)\(path)") else { throw Outcome.debugging }
+        let settings = URLSessionConfiguration.ephemeral
+        settings.connectionProxyDictionary = [:]
+        settings.timeoutIntervalForRequest = 900
+        task = URLSession(configuration: settings).webSocketTask(with: url)
+        task.maximumMessageSize = 32 << 20
+        task.resume()
+        listen()
+    }
+
+    private func listen() {
+        task.receive { [weak self] result in
+            guard let self else { return }
+            var text: String?
+            if case let .success(.string(value)) = result { text = value }
+            self.lock.lock()
+            self.inbox.append(text)
+            self.lock.unlock()
+            self.arrived.signal()
+            if text != nil { self.listen() }
+        }
+    }
+
+    // The first send completes only when Chrome accepts the connection, which waits for the owner's Allow.
+    func send(_ text: String, until deadline: TimeInterval) throws {
+        let sent = DispatchSemaphore(value: 0)
+        var failed = true
+        task.send(.string(text)) { failed = $0 != nil; sent.signal() }
+        let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        guard sent.wait(timeout: .now() + remaining) == .success, !failed else { throw Outcome.incomplete }
+    }
+
+    func receive(until deadline: TimeInterval) throws -> String {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0, arrived.wait(timeout: .now() + remaining) == .success else { throw Outcome.incomplete }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let text = inbox.removeFirst() else {
+            inbox.append(nil)
+            arrived.signal()
+            throw Outcome.identity
+        }
+        return text
+    }
+
+    func stop() { task.cancel(with: .goingAway, reason: nil) }
+}
+
+// True when the given process itself listens for TCP connections on the port.
+private func listens(_ pid: pid_t, on port: Int) -> Bool {
+    let stride = MemoryLayout<proc_fdinfo>.stride
+    let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard size > 0 else { return false }
+    var files = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 64)
+    let used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &files, Int32(files.count * stride))
+    for file in files.prefix(max(0, Int(used)) / stride) where file.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+        var info = socket_fdinfo()
+        let length = Int32(MemoryLayout<socket_fdinfo>.size)
+        guard proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
+              info.psi.soi_kind == SOCKINFO_TCP else { continue }
+        let tcp = info.psi.soi_proto.pri_tcp
+        if tcp.tcpsi_state == TSI_S_LISTEN,
+           Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))) == port { return true }
+    }
+    return false
+}
+
+private func say(_ lines: [String]) -> Bool {
+    (try? FileHandle.standardOutput.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))) != nil
+}
+
+private func runSession() throws {
+    alarm(0)
+    signal(SIGPIPE, SIG_IGN)
+    let chrome = try Chrome.running(accessibility: false)
+    let identity = ProcessIdentity(pid: chrome.pid, launch: chrome.launch, bundle: chrome.bundle)
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let endpoint = try debugEndpoint(ownedSmallFile(home + "/Library/Application Support/Google/Chrome/DevToolsActivePort"))
+    guard listens(chrome.pid, on: endpoint.port) else { throw Outcome.debugging }
+    let socket = try Socket(port: endpoint.port, path: endpoint.path)
+    defer { socket.stop() }
+    let desk = Desk(
+        identity: {
+            let now = try Chrome.running(accessibility: false)
+            guard chrome.matches(now.application) else { throw Outcome.identity }
+            return identity
+        },
+        front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+        activate: { NSRunningApplication(processIdentifier: $0)?.activate() ?? false },
+        now: { ProcessInfo.processInfo.systemUptime },
+        pause: { Thread.sleep(forTimeInterval: $0) })
+    let session = Session(link: Link(socket), desk: desk, chrome: identity, debugPort: endpoint.port)
+    try session.ready(within: 120)
+    guard say(["READY"]) else { return }
+
+    let lock = NSLock(), waiting = DispatchSemaphore(value: 0)
+    var lines = [String?]()
+    Thread.detachNewThread {
+        while true {
+            let line = readLine(strippingNewline: true)
+            lock.lock()
+            lines.append(line)
+            lock.unlock()
+            waiting.signal()
+            if line == nil { return }
+        }
+    }
+    while !session.over, waiting.wait(timeout: .now() + 600) == .success {
+        lock.lock()
+        let line = lines.removeFirst()
+        lock.unlock()
+        guard let line, say(session.run(line)) else { break }
+    }
+    if !session.over { session.shutdown() }
+}
+
 @main
 enum GlideChrome {
     @MainActor
@@ -183,8 +307,10 @@ enum GlideChrome {
         alarm(25)
         do {
             let command = try Command(Array(CommandLine.arguments.dropFirst()))
+            if case .session = command { return try runSession() }
             guard case let .observe(request) = command else {
-                let (chrome, tabs) = try Chrome.tabs(at: command.url, until: ProcessInfo.processInfo.systemUptime + 18)
+                guard let url = command.url else { throw Outcome.arguments }
+                let (chrome, tabs) = try Chrome.tabs(at: url, until: ProcessInfo.processInfo.systemUptime + 18)
                 if case let .tab(ref, _) = command { print(try heldReport(ref, chrome, tabs)) }
                 else { print(try tabsReport(chrome, tabs).joined(separator: "\n")) }
                 return
