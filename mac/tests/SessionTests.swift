@@ -2732,6 +2732,11 @@ func scriptChecks() {
     for deep in [100, 600, 200_000] { expect(shown(["value": text(deep, "{\"password\":\"hunter2\"}")]) == ["VALUE \"protected\""]) }
     expect(shown(["value": text(99, "{\"password\":\"hunter2\"}")])?[0].contains("{\\\"password\\\":\\\"protected\\\"}") == true)
     expect(shown(["value": [text(100, "1")]]) == ["VALUE [\"protected\"]"] && shown(["value": [text(99, "1")]]) == ["VALUE [\"\(text(99, "1"))\"]"])
+    // A text that ends in an escaped backslash is over at its quote, and objects count like lists.
+    for deep in [99, 600] {
+        let objects = String(repeating: "{\"a\":", count: deep) + "{\"password\":\"hunter2\"}" + String(repeating: "}", count: deep)
+        expect(shown(["value": "[\"\\\\\",\(objects)]"]) == ["VALUE \"protected\""])
+    }
     // Brackets inside quoted text, also after an escaped quote, and side by side do not count.
     let flat = "[\"\\\"" + String(repeating: "[", count: 200) + "\"" + String(repeating: ",[]", count: 200) + "]"
     expect(withoutSecrets(flat) as? String == flat)
