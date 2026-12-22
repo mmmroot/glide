@@ -805,6 +805,12 @@ func pictureFolderChecks() throws {
             rejects(.place) { _ = try pictures.save(Data("x".utf8)) }
             expect(names(folder).count == 1 && chmod(path, before) == 0)
         }
+        // A picture stored before the folder stopped passing is still removed when the session ends then.
+        let kept = try pictures.save(Data("kept".utf8))
+        expect(chmod(folder, 0o750) == 0)
+        rejects(.place) { _ = try pictures.save(Data("x".utf8)) }
+        pictures.remove(kept)
+        expect(mode(kept) == nil && names(folder).count == 1 && chmod(folder, 0o700) == 0)
         let two = try pictures.save(Data("two".utf8))
         expect(names(folder).count == 2 && files.contents(atPath: two) == Data("two".utf8))
         expect(rename(folder, folder + ".old") == 0 && mkdir(folder, 0o700) == 0)

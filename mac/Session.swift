@@ -331,14 +331,14 @@ func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> (lines: 
 }
 
 // Whether a picture of this page could show what `observe` never prints: a password, one-time-code or card field
-// that holds a value. Every node of the tree counts, listed by `observe` or not, and what cannot be looked up
-// counts as protected: a field without a node to ask about, more fields than are asked about, a tree too large.
+// that holds a value. Every node of the tree that holds a value counts, whatever its role and listed by `observe`
+// or not, and what cannot be looked up counts as protected: a value without a node to ask about, more values than
+// are asked about, a tree too large.
 func guarded(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> Bool {
     guard nodes.count <= 20_000 else { return true }
     var asked = 0
     for node in nodes {
-        let role = text(node, "role")
-        guard editable.contains(role) || role == "slider", !text(node, "value").isEmpty else { continue }
+        guard !text(node, "value").isEmpty else { continue }
         asked += 1
         guard asked <= 40, let backend = node["backendDOMNodeId"] as? Int else { return true }
         if try secret(backend) { return true }
@@ -586,7 +586,7 @@ final class Session {
         deadline = limit
         // 16 MiB of picture is 22,369,624 characters of base64; a longer answer is not decoded at all.
         guard let coded = try answer.get()["data"] as? String, coded.utf8.count <= 22_369_624,
-              let data = Data(base64Encoded: coded), let size = pngSize(data) else { throw Outcome.incomplete }
+              let data = Data(base64Encoded: coded), data.count <= 16 << 20, let size = pngSize(data) else { throw Outcome.incomplete }
         try clear()
         let path = try desk.keep(data)
         // The oldest goes only once the new one is stored.

@@ -171,11 +171,11 @@ final class Pictures {
         return (info.st_dev, info.st_ino)
     }
 
-    // The folder held open is still sound, and both names still lead to it: `Glide` passes its own look, and
-    // `pictures` in it is this very directory, not a link to it.
-    private func holds() -> Bool {
+    // The open folder is sound, and both names lead to it: `Glide` passes its own look, and `pictures` in it is
+    // this very directory, not a link to it.
+    private func holds(_ fd: Int32) -> Bool {
         var named = stat()
-        guard folder >= 0, let mine = sound(folder), keptFolderIdentity(parent: parent, owner: owner) != nil,
+        guard fd >= 0, let mine = sound(fd), keptFolderIdentity(parent: parent, owner: owner) != nil,
               lstat(path, &named) == 0, named.st_mode & S_IFMT == S_IFDIR else { return false }
         return (named.st_dev, named.st_ino) == mine
     }
@@ -183,9 +183,7 @@ final class Pictures {
     // The checked folder, opened on first use and again after it stopped holding. (`step` is called once `Glide`
     // is open and once `pictures` is; tests change the folders there.)
     private func opened(step: (String) -> Void) throws -> Int32 {
-        if holds() { return folder }
-        if folder >= 0 { close(folder) }
-        folder = -1
+        if holds(folder) { return folder }
         // The socket's path limit applies here too: one rule for the folder, whatever is put in it.
         let glide = open(try keptFolder(parent: parent, create: true, owner: owner), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard glide >= 0 else { throw Outcome.place }
@@ -197,13 +195,15 @@ final class Pictures {
         guard mkdirat(glide, "pictures", 0o700) == 0 || errno == EEXIST else { throw Outcome.place }
         let fd = openat(glide, "pictures", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Outcome.place }
-        folder = fd
         step("pictures")
-        guard holds() else {
+        guard holds(fd) else {
             close(fd)
-            folder = -1
             throw Outcome.place
         }
+        // The folder used until now stays open until another one has passed: the pictures in it are still removed
+        // through it when no other folder is accepted.
+        if folder >= 0 { close(folder) }
+        folder = fd
         sweep()
         return fd
     }
@@ -262,8 +262,7 @@ final class Pictures {
                 String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
             }
             guard name.range(of: Pictures.form, options: .regularExpression) != nil,
-                  let pid = pid_t(name.split(separator: "-")[1]), pid > 0, pid != getpid(),
-                  kill(pid, 0) != 0, errno == ESRCH else { continue }
+                  let pid = pid_t(name.split(separator: "-")[1]), pid > 0, kill(pid, 0) != 0, errno == ESRCH else { continue }
             stale.append(name)
         }
         for name in stale {

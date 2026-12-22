@@ -1558,13 +1558,14 @@ func pictureChecks() {
         asked = []
         return (try? guarded(nodes) { asked.append($0); return secret.contains($0) }) ?? true
     }
-    expect(!rule([]) && !rule([ax("1", "textbox", "Note", backend: 8, value: "x"), ax("2", "button", "Go", backend: 9, value: "x")]) && asked == [8])
+    expect(!rule([]) && !rule([ax("1", "textbox", "Note", backend: 8, value: "x"), ax("2", "button", "Go", backend: 9)]) && asked == [8])
     expect(rule([ax("1", "textbox", "Code", backend: 8, value: "123456")], secret: [8]))
     expect(!rule([ax("1", "textbox", "Code", backend: 8), ax("2", "textbox", "Code", backend: 9, value: "")], secret: [8, 9]) && asked == [])
     // Not listed by `observe`, hidden from it, without a parent, far down the page: all the same here.
     expect(rule([ax("1", "textbox", "Code", backend: 8, value: "1", ignored: true)], secret: [8]))
     expect(rule((1...450).map { (number: Int) in ax("t\(number)", "StaticText", "line") } + [ax("x", "searchbox", "Code", backend: 8, parent: "nowhere", value: "1")], secret: [8]))
-    for role in ["textbox", "searchbox", "combobox", "spinbutton", "slider"] {
+    // Whatever role the page gives the field.
+    for role in ["textbox", "searchbox", "combobox", "spinbutton", "slider", "button", "listbox", "generic", "Date", ""] {
         expect(rule([ax("1", role, "Field", backend: 8, value: "1")], secret: [8]) && asked == [8])
         expect(rule([ax("1", role, "Field", value: "1")]) && asked == [])
     }
@@ -1629,7 +1630,9 @@ func pictureChecks() {
     let wrong: [Any?] = [nil, 7, "", "not base64 at all!", String(png().base64EncodedString().dropLast(4)) + "\n" + "AAAA",
                          Data("hello, this is certainly not a picture".utf8).base64EncodedString(), png().prefix(32).base64EncodedString(),
                          png(0, 600).base64EncodedString(), png(20_001, 600).base64EncodedString(),
-                         png(more: (16 << 20) - 30).base64EncodedString()]  // one more group of base64 than 16 MiB makes
+                         // One, two and three bytes more than 16 MiB: the first two make text of the same length.
+                         png(more: (16 << 20) - 32).base64EncodedString(), png(more: (16 << 20) - 31).base64EncodedString(),
+                         png(more: (16 << 20) - 30).base64EncodedString()]
     for shot in wrong {
         let (browser, seat, session) = plain()
         browser.shot = shot
