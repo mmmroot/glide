@@ -18,6 +18,9 @@ final class Browser: Wire {
     var queue = [String]()
     var created = 0
     var closed = false
+    var keepsTabs = false
+    var scroll = 0.0
+    var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0]
     var deadlines = [TimeInterval]()
 
     private func push(_ object: Fields) {
@@ -50,7 +53,11 @@ final class Browser: Wire {
             order.append("N\(created)")
             pages["N\(created)"] = (params["url"] as! String, nil)
             result["targetId"] = "N\(created)"
-        case "Target.closeTarget": pages[params["targetId"] as! String] = nil
+        case "Target.closeTarget":
+            if keepsTabs { result["success"] = false } else { pages[params["targetId"] as! String] = nil }
+        case "Page.getLayoutMetrics":
+            result["cssLayoutViewport"] = ["pageX": 0, "pageY": scroll, "clientWidth": 800, "clientHeight": 600]
+            result["cssVisualViewport"] = view
         case "Accessibility.getFullAXTree": result["nodes"] = nodes
         case "DOM.describeNode":
             guard let node = dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
@@ -146,7 +153,7 @@ func sessionChecks() throws {
     expect(Method.allCases.map(\.rawValue).sorted() == [
         "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "DOM.getContentQuads", "DOM.getNodeForLocation",
         "DOM.scrollIntoViewIfNeeded", "Emulation.setFocusEmulationEnabled", "Input.dispatchKeyEvent",
-        "Input.dispatchMouseEvent", "Input.insertText", "Page.enable", "Page.handleJavaScriptDialog",
+        "Input.dispatchMouseEvent", "Input.insertText", "Page.enable", "Page.getLayoutMetrics", "Page.handleJavaScriptDialog",
         "Page.setInterceptFileChooserDialog", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
         "Target.detachFromTarget", "Target.getTargets"])
 
@@ -197,6 +204,7 @@ func sessionChecks() throws {
     expect(protected(["type": "PASSWORD"]) && protected(["autocomplete": "section-a Current-Password"]))
     expect(protected(["autocomplete": "one-time-code"]) && protected(["autocomplete": "billing CC-number"]))
     expect(!protected(["type": "text", "autocomplete": "email"]) && !protected([:]))
+    expect(protected(["autocomplete": "one-time-code\t"]) && protected(["autocomplete": "shipping\ncc-number"]))
 
     // The link answers errors with fixed outcomes and handles events only for its own sessions.
     do {
@@ -228,11 +236,16 @@ func sessionChecks() throws {
         rejects(.incomplete) { _ = try link.call(.targets, until: 1) }
         browser.queue = []
         link.notes = []
-        link.leaving = true
-        browser.events["Target.getTargets"] = [unload, dialog]
+        // A leave-page prompt is accepted only on the one tab that is being closed.
+        link.managed = ["s-T1", "s-T2"]
+        link.leaving = "s-T1"
+        var other = unload
+        other["sessionId"] = "s-T2"
+        browser.events["Target.getTargets"] = [unload, dialog, other]
         _ = try link.call(.targets, until: 1)
-        expect(browser.sent.suffix(2).map { $0.params["accept"] as? Bool } == [true, false])
-        expect(link.notes.isEmpty)
+        expect(browser.sent.suffix(3).map { $0.params["accept"] as? Bool } == [true, false, false])
+        expect(browser.sent.suffix(3).map(\.session) == ["s-T1", "s-T1", "s-T2"])
+        expect(link.notes == ["DIALOG_DISMISSED", "DIALOG_DISMISSED"])
     }
 
     // Waiting for the owner's Allow that never comes.
@@ -244,6 +257,11 @@ func sessionChecks() throws {
         try session.ready(within: 120)
         // The whole Allow window applies to sending as well as to the reply.
         expect(browser.deadlines == [120, 120])
+        // A Chrome that was replaced during the wait is not the one that was checked.
+        let (_, seat, late) = world()
+        seat.running = false
+        rejects(.identity) { try late.ready(within: 120) }
+        expect(late.over)
     }
 
     // Command grammar: nothing malformed reaches Chrome.
@@ -289,6 +307,15 @@ func sessionChecks() throws {
         expect(session.run("hold https://example.com/second") == ["DONE 7 INCOMPLETE"])
         expect(browser.sent.last?.method == "Target.detachFromTarget" && browser.count("Target.closeTarget") == 0)
         expect(session.run("observe h2") == ["DONE 8 INVALID_REQUEST"])
+    }
+    // Cleaning up after a failed set-up gets its own time, even when the command's time is what ran out.
+    do {
+        let (browser, seat, session) = world()
+        browser.fail = ["Page.enable"]
+        browser.hooks["Page.enable"] = { _, _ in seat.clock += 20 }
+        expect(session.run("open https://example.com/slow") == ["DONE 1 INCOMPLETE"])
+        expect(browser.names().suffix(2) == ["Target.detachFromTarget", "Target.closeTarget"])
+        expect(browser.deadlines.suffix(2) == [22, 22] && browser.pages["N1"] == nil)
     }
 
     // open: always in the background, at most eight handles, cleaned up when set-up fails.
@@ -346,15 +373,19 @@ func sessionChecks() throws {
         }
     }
     // The same proof is repeated immediately before the first input frame.
+    // Before anything is prepared (call 2) and again as the last exchange before the input (call 3).
     for command in ["click h1 1", "type h1 2 hello", "key h1 Enter"] {
-        let (browser, _, session) = held()
-        var calls = 0
-        browser.hooks["Target.getTargets"] = { browser, _ in
-            calls += 1
-            if calls == 2 { browser.pages["T1"]?.url = "https://other.example/" }
+        for moment in [2, 3] {
+            let (browser, _, session) = held()
+            var calls = 0
+            browser.hooks["Target.getTargets"] = { browser, _ in
+                calls += 1
+                if calls == moment { browser.pages["T1"]?.url = "https://other.example/" }
+            }
+            expect(session.run(command) == ["DONE 3 LEFT_SITE"])
+            expect(browser.count("Input.") == 0 && browser.count("DOM.focus") == (moment == 3 && command.hasPrefix("type") ? 1 : 0))
+            if moment == 3 { expect(browser.sent.last?.method == "Target.getTargets") }
         }
-        expect(session.run(command) == ["DONE 3 LEFT_SITE"])
-        expect(browser.count("Input.") == 0)
     }
 
     // An element is acted on only while it is still what the operator saw.
@@ -380,22 +411,29 @@ func sessionChecks() throws {
         let (browser, seat, session) = held()
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
-        expect(Array(browser.names(from: start).prefix(12)) == [
+        expect(Array(browser.names(from: start).prefix(14)) == [
             "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.describeNode",
-            "DOM.scrollIntoViewIfNeeded", "DOM.getContentQuads", "DOM.getNodeForLocation", "DOM.describeNode",
-            "Target.getTargets", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
+            "DOM.scrollIntoViewIfNeeded", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
+            "DOM.getNodeForLocation", "Target.getTargets", "Target.getTargets",
+            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
         expect(mouse.map { $0.params["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
         expect(mouse.allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 && $0.session == "s-T1" })
         expect(mouse.map { $0.params["clickCount"] as? Int } == [0, 1, 1])
-        expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30)
+        expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 20)
         let deep = browser.sent.last { $0.method == "DOM.describeNode" }!.params
         expect(deep["depth"] as? Int == -1 && deep["pierce"] as? Bool == true)
-        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 10)
+        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 11)
         expect(seat.activated.isEmpty && !session.over)
+        // On a scrolled page the hit test takes the place in the page, the mouse the place in the window.
+        browser.scroll = 2500.4
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
+        expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2520)
+        expect(browser.sent.suffix(11).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 })
     }
     // Anything drawn over the element, or a shape that is not a real box, stops the click.
-    for obstacle in ["other", "error", "flat", "negative", "far", "none", "short", "huge"] {
+    for obstacle in ["other", "error", "flat", "negative", "far", "none", "short", "huge", "below", "pinched", "shifted", "unmeasured",
+                     "frame", "inframe"] {
         let (browser, _, session) = held()
         switch obstacle {
         case "other": browser.hit = 999
@@ -405,6 +443,13 @@ func sessionChecks() throws {
         case "far": browser.quads = [[1e9, 10, 1e9 + 40, 10, 1e9 + 40, 30, 1e9, 30]]
         case "none": browser.quads = []
         case "short": browser.quads = [[10, 10, 50, 10]]
+        case "below": browser.quads = [[10, 590, 50, 590, 50, 612, 10, 612]]
+        case "pinched": browser.view["scale"] = 2
+        case "shifted": browser.view["offsetY"] = 4
+        case "unmeasured": browser.view = [:]
+        case "frame", "inframe":
+            browser.dom[7] = element("BUTTON", 7, [], children: [element("IFRAME", 71, [], children: [element("#text", 72)])])
+            browser.hit = obstacle == "frame" ? 71 : 72
         default: browser.dom[7] = element("BUTTON", 7, [], children: (100..<5200).map { element("I", $0) })
         }
         expect(session.run("click h1 1") == ["DONE 3 \(obstacle == "huge" ? "INCOMPLETE" : "OBSCURED")"])
@@ -428,7 +473,7 @@ func sessionChecks() throws {
         browser.dom[9] = element("AREA", 9, ["target", "pop"])
         expect(session.run("click h1 3").first == "OPENED h3" && browser.count("Target.createTarget") == 2)
     }
-    for refusal in ["cross", "port", "nourl", "long", "form", "formtarget", "full"] {
+    for refusal in ["cross", "port", "nourl", "long", "form", "formurl", "formtarget", "full"] {
         let (browser, _, session) = held()
         var command = "click h1 3"
         browser.dom[9] = element("A", 9, ["target", "_blank"])
@@ -442,6 +487,7 @@ func sessionChecks() throws {
             browser.dom[9] = element("A", 9)
             browser.dom[1] = element("FORM", 1, ["target", "results"])
             command = "click h1 1"
+        case "formurl": browser.dom[9] = element("FORM", 9, ["target", "_blank"])
         case "formtarget":
             browser.dom[7] = element("BUTTON", 7, ["formtarget", "_blank"])
             command = "click h1 1"
@@ -451,6 +497,42 @@ func sessionChecks() throws {
         _ = session.run("observe h1")
         expect(session.run(command).last?.hasSuffix(" OPENS_TAB") == true)
         expect(browser.count("Input.") == 0 && browser.count("Target.createTarget") == made)
+    }
+    // What sits under the click point inside the control counts too, and so does a form elsewhere in the page.
+    for (inner, outcome) in [(element("A", 71, ["target", "_blank"], children: [element("#text", 70)]), "OPENS_TAB"),
+                             (element("SPAN", 71, [], children: [element("BUTTON", 72, ["formtarget", "x"], children: [element("#text", 70)])]), "OPENS_TAB"),
+                             (element("INPUT", 70, ["type", "Submit", "form", "elsewhere"]), "OPENS_TAB"),
+                             (element("A", 71, ["target", "_self"], children: [element("#text", 70)]), "OK"),
+                             (element("INPUT", 70, ["type", "text", "form", "elsewhere"]), "OK")] {
+        let (browser, _, session) = held()
+        // The second child is a new-tab link beside the click point, which changes nothing.
+        browser.dom[7] = element("DIV", 7, [], children: [inner, element("A", 73, ["target", "_blank"], children: [element("#text", 74)])])
+        expect(session.run("click h1 1").last == "DONE 3 \(outcome)")
+        expect(browser.count("Input.") == (outcome == "OK" ? 3 : 0) && browser.count("Target.createTarget") == 0)
+    }
+    for (attributes, outcome) in [(["form", "elsewhere"], "OPENS_TAB"), (["form", "elsewhere", "type", "submit"], "OPENS_TAB"),
+                                  (["form", "elsewhere", "formtarget", "_blank"], "OPENS_TAB"),
+                                  (["form", "elsewhere", "type", "Button"], "OK"), (["form", "elsewhere", "formtarget", "_self"], "OK")] {
+        let (browser, _, session) = held()
+        browser.dom[7] = element("BUTTON", 7, attributes, children: [element("#text", 70)])
+        expect(session.run("click h1 1").last == "DONE 3 \(outcome)")
+        expect(browser.count("Input.") == (outcome == "OK" ? 3 : 0))
+    }
+    // The walk up the page must reach the top: a very deep or broken chain refuses.
+    for (depth, broken, outcome) in [(200, false, "OK"), (300, false, "OPENS_TAB"), (3, true, "OPENS_TAB")] {
+        let (browser, _, session) = held()
+        browser.nodes[1] = ax("2", "button", "Add one", backend: 7, parent: "c1", children: ["20"])
+        browser.nodes += (1...depth).map { ax("c\($0)", "generic", parent: $0 == depth ? (broken ? "nowhere" : "1") : "c\($0 + 1)", ignored: true) }
+        expect(session.run("click h1 1").last == "DONE 3 \(outcome)")
+        expect(browser.count("Input.") == (outcome == "OK" ? 3 : 0))
+    }
+    // A new-tab form far up the page is still found.
+    do {
+        let (browser, _, session) = held()
+        browser.nodes[1] = ax("2", "button", "Add one", backend: 7, parent: "c1", children: ["20"])
+        browser.nodes += (1...100).map { ax("c\($0)", "generic", backend: $0 == 90 ? 900 : nil, parent: $0 == 100 ? "1" : "c\($0 + 1)", ignored: true) }
+        browser.dom[900] = element("FORM", 900, ["target", "_blank"])
+        expect(session.run("click h1 1") == ["DONE 3 OPENS_TAB"] && browser.count("Input.") == 0)
     }
     // A target attribute on a node that cannot open anything is no reason to refuse.
     do {
@@ -465,9 +547,10 @@ func sessionChecks() throws {
         let (browser, _, session) = held()
         let start = browser.sent.count
         expect(session.run("type h1 2 hello  wide world") == ["TYPED", "DONE 3 OK"])
-        expect(Array(browser.names(from: start).prefix(9)) == [
-            "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "Accessibility.getFullAXTree",
-            "Target.getTargets", "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.insertText"])
+        expect(Array(browser.names(from: start).prefix(11)) == [
+            "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets", "DOM.focus",
+            "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets",
+            "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.insertText"])
         expect(browser.last("Input.insertText")?["text"] as? String == "hello  wide world")
         let keys = browser.sent.filter { $0.method == "Input.dispatchKeyEvent" }.map(\.params)
         expect(keys[0]["commands"] as? [String] == ["selectAll"] && keys[0]["type"] as? String == "rawKeyDown")
@@ -489,6 +572,27 @@ func sessionChecks() throws {
         expect(session.run(command) == ["DONE 3 \(outcome)"])
         expect(browser.count("Input.") == 0)
         expect(browser.count("DOM.focus") == (refusal == "unfocused" ? 1 : 0))
+    }
+
+    // Taking focus runs page script. Whatever it changes is seen before any text is sent.
+    for (trick, outcome) in [("password", "PROTECTED_FIELD"), ("readonly", "NOT_EDITABLE"), ("disabled", "NOT_EDITABLE"),
+                             ("role", "NOT_EDITABLE"), ("hidden", "NOT_EDITABLE"), ("popup", "FOCUS_TAKEN")] {
+        let (browser, seat, session) = held()
+        browser.hooks["DOM.focus"] = { browser, _ in
+            switch trick {
+            case "password": browser.dom[8] = element("INPUT", 8, ["type", "password"])
+            case "role": browser.nodes[3]["role"] = ["value": "button"]
+            case "hidden": browser.nodes[3]["ignored"] = true
+            case "popup":
+                browser.order.append("P1")
+                browser.pages["P1"] = ("https://ads.example/", "T1")
+                seat.front = 45
+            default: browser.nodes[3] = ax("3", "textbox", "Note", backend: 8, value: "x", props: [trick: true])
+            }
+        }
+        expect(session.run("type h1 2 hello") == (trick == "popup" ? ["FOCUS RESTORED"] : []) + ["DONE 3 \(outcome)"])
+        expect(browser.count("Input.") == 0 && browser.count("DOM.focus") == 1)
+        if trick == "popup" { expect(browser.pages["P1"] == nil && seat.activated == [900] && session.over) }
     }
 
     // key: a fixed table.
@@ -593,19 +697,46 @@ func sessionChecks() throws {
         let (browser, _, session) = held()
         expect(session.run("open https://example.com/mine").first == "OPENED h2")
         expect(session.run("open https://example.com/two").first == "OPENED h3")
-        expect(session.run("close h1") == ["RELEASED", "DONE 5 OK"])
-        expect(browser.sent.last?.method == "Target.detachFromTarget" && browser.count("Target.closeTarget") == 0)
+        func leaving(_ channel: String) -> Fields {
+            ["method": "Page.javascriptDialogOpening", "sessionId": channel, "params": ["type": "beforeunload"]]
+        }
+        // Letting go of a held tab never answers its leave-page prompt with yes.
+        browser.events["Target.detachFromTarget"] = [leaving("s-T1")]
+        expect(session.run("close h1") == ["RELEASED", "DIALOG_DISMISSED", "DONE 5 OK"])
+        expect(browser.last("Page.handleJavaScriptDialog")?["accept"] as? Bool == false)
+        expect(browser.count("Target.detachFromTarget") == 1 && browser.count("Target.closeTarget") == 0)
         expect(browser.pages["T1"] != nil && session.run("observe h1") == ["DONE 6 INVALID_REQUEST"])
         expect(session.run("hold https://example.com/app") == ["HELD h4", "DONE 7 OK"])
         // Leaving a tab the session opened accepts its leave-page prompt; nothing else is ever accepted.
-        browser.events["Target.closeTarget"] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-N1",
-                                                 "params": ["type": "beforeunload"]]]
-        expect(session.run("close h2") == ["CLOSED", "DONE 8 OK"])
-        expect(browser.last("Page.handleJavaScriptDialog")?["accept"] as? Bool == true && browser.pages["N1"] == nil)
+        // A tab Chrome did not close keeps its handle.
+        browser.keepsTabs = true
+        expect(session.run("close h2") == ["DONE 8 INCOMPLETE"] && session.run("observe h2").last == "DONE 9 OK")
+        browser.keepsTabs = false
+        // The held tab and the other opened tab ask at the same moment: only the tab being closed is let go.
+        browser.events["Target.closeTarget"] = [leaving("s-T1"), leaving("s-N2"), leaving("s-N1")]
+        expect(session.run("close h2") == ["CLOSED", "DIALOG_DISMISSED", "DIALOG_DISMISSED", "DONE 10 OK"])
+        expect(browser.sent.filter { $0.method == "Page.handleJavaScriptDialog" }.map { $0.params["accept"] as? Bool } == [false, false, false, true])
+        expect(browser.pages["N1"] == nil)
         browser.fail = ["Target.detachFromTarget"]
-        expect(session.run("quit") == ["DONE 9 OK"] && session.over)
+        browser.events["Target.closeTarget"] = [leaving("s-T1"), leaving("s-N2")]
+        browser.events["Target.detachFromTarget"] = [leaving("s-T1"), leaving("s-N2")]
+        expect(session.run("quit").last == "DONE 11 OK" && session.over)
+        let answers = browser.sent.filter { $0.method == "Page.handleJavaScriptDialog" }.dropFirst(4)
+        // Only the opened tab is let go, and only by the exchange that closes it.
+        expect(answers.count == 4 && answers.filter { $0.params["accept"] as? Bool == true }.map(\.session) == ["s-N2"])
         expect(browser.pages["N2"] == nil && browser.pages["T1"] != nil)
-        expect(browser.sent.filter { $0.method == "Target.closeTarget" }.compactMap { $0.params["targetId"] as? String } == ["N1", "N2"])
+        expect(browser.sent.filter { $0.method == "Target.closeTarget" }.compactMap { $0.params["targetId"] as? String } == ["N1", "N1", "N2"])
+    }
+
+    // Handle numbers keep working however many tabs a long session has opened.
+    do {
+        let (_, _, session) = world()
+        for number in 1...1000 {
+            expect(session.run("open https://example.com/p").first == "OPENED h\(number)")
+            expect(session.run("close h\(number)").first == "CLOSED")
+        }
+        expect(session.run("open https://example.com/p").first == "OPENED h1001" && session.run("observe h1001").last?.hasSuffix(" OK") == true)
+        expect(session.run("close h1001").first == "CLOSED")
     }
 
     // A silent or failing Chrome gives a fixed outcome, and nothing private is echoed.
