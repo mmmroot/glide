@@ -379,9 +379,13 @@ final class Session {
             do {
                 guard !over else { throw Outcome.identity }
                 guard (try? desk.identity()) == chrome else { throw Outcome.identity }
-                // Whatever an earlier step caused is dealt with first. `quit` tries as well, but its cleanup
-                // must not depend on a tab list.
-                if line == "quit" { try? sweep() } else { try sweep() }
+                // Whatever an earlier step caused is dealt with first. `quit` tries as well: its cleanup must not
+                // depend on a tab list, but a Chrome that is gone is told nothing more.
+                if line == "quit" {
+                    do { try sweep() } catch Outcome.identity { throw Outcome.identity } catch {}
+                } else {
+                    try sweep()
+                }
                 reply = try step(line)
             } catch {
                 reply = []

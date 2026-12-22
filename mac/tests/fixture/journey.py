@@ -33,7 +33,11 @@ count = 0
 @atexit.register
 def finish():
     # End of input ends the session; it closes the tabs it opened before this script is gone.
-    session.stdin.close()
+    for pipe in (session.stdin, session.stdout):
+        try:
+            pipe.close()
+        except OSError:
+            pass
     try:
         session.wait(timeout=10)
     except subprocess.TimeoutExpired:

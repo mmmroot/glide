@@ -1026,12 +1026,22 @@ func watchChecks() {
         expect(asked(on: loop, within: 0.05) { () -> Int in count.value! += 1; return 1 } == nil)
         CFRunLoopRunInMode(.defaultMode, 0.05, false)
         expect(count.value == 0)
-        Thread.detachNewThread {
-            got.value = asked(on: loop, within: 5) { () -> Int in count.value! += 1; return 7 }
-            CFRunLoopStop(loop)
+        func fromAnotherThread(within limit: TimeInterval, _ ask: @escaping () -> Int) -> Int? {
+            Thread.detachNewThread {
+                let answer = asked(on: loop, within: limit, ask)
+                got.lock.lock()
+                got.value = answer
+                got.lock.unlock()
+                CFRunLoopStop(loop)
+            }
+            CFRunLoopRunInMode(.defaultMode, 5, false)
+            got.lock.lock()
+            defer { got.lock.unlock() }
+            return got.value
         }
-        CFRunLoopRunInMode(.defaultMode, 5, false)
-        expect(got.value == 7 && count.value == 1)
+        expect(fromAnotherThread(within: 5) { count.value! += 1; return 7 } == 7 && count.value == 1)
+        // An answer that is being given when the wait ends is not lost.
+        expect(fromAnotherThread(within: 0.05) { Thread.sleep(forTimeInterval: 0.3); return 9 } == 9)
         alive.invalidate()
     }
 
@@ -1085,6 +1095,20 @@ func watchChecks() {
         seat.front = 45
         expect(session.run("quit") == ["FOCUS RESTORED", "DONE 4 OK"] && closedTabs(browser) == ["P1"] && seat.activated == [900])
         expect(session.over && !session.verdict)
+    }
+    // But a Chrome that is gone, or a closed connection, ends quit like any other command: nothing more is sent.
+    for scene in ["gone", "closed"] {
+        let (browser, seat, session) = held()
+        expect(session.run("open https://example.com/mine").first == "OPENED h2")
+        expect(session.run("click h1 1").last == "DONE 4 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        if scene == "gone" { browser.hooks["Target.closeTarget"] = { _, _ in seat.running = false } }
+        if scene == "closed" { browser.closed = true }
+        let start = browser.sent.count
+        expect(session.run("quit") == ["DONE 5 CHROME_UNAVAILABLE"] && session.over && seat.activated.isEmpty)
+        expect(browser.names(from: start) == (scene == "gone" ? ["Target.getTargets", "Target.closeTarget"] : ["Target.getTargets"]))
     }
     // Any other command reports a failing check as its own outcome and changes nothing.
     do {
