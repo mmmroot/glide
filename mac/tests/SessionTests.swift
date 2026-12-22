@@ -24,6 +24,7 @@ final class Browser: Wire {
     var scroll = 0.0
     var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0]
     var deadlines = [TimeInterval]()
+    var shot: Any? = png().base64EncodedString()
 
     private func push(_ object: Fields) {
         queue.append(String(data: try! JSONSerialization.data(withJSONObject: object), encoding: .utf8)!)
@@ -66,6 +67,7 @@ final class Browser: Wire {
             result["cssLayoutViewport"] = ["pageX": 0, "pageY": scroll, "clientWidth": 800, "clientHeight": 600]
             result["cssVisualViewport"] = view
         case "Accessibility.getFullAXTree": result["nodes"] = nodes
+        case "Page.captureScreenshot": if let shot { result["data"] = shot }
         case "DOM.describeNode":
             guard let node = dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
             result["node"] = node
@@ -102,6 +104,16 @@ final class Seat {
     var running = true
     var clock: TimeInterval = 0
     var paused: (() -> Void)?
+    var kept = [Data]()
+    var dropped = [String]()
+    var keeps = true
+}
+
+// The start of a PNG of this size, and `more` bytes after it.
+func png(_ width: Int = 800, _ height: Int = 600, more: Int = 0) -> Data {
+    func four(_ number: Int) -> [UInt8] { [24, 16, 8, 0].map { UInt8(number >> $0 & 255) } }
+    return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52] + four(width) + four(height)
+                + [8, 6, 0, 0, 0, 1, 2, 3, 4]) + Data(count: more)
 }
 
 func ax(_ id: String, _ role: String, _ name: String = "", backend: Int? = nil, parent: String? = "1",
@@ -145,7 +157,13 @@ func world() -> (Browser, Seat, Session) {
     let desk = Desk(identity: { guard seat.running else { throw Outcome.identity }; return chromeID },
                     front: { seat.front },
                     activate: { seat.activated.append($0); if seat.restores { seat.front = $0 }; return seat.restores },
-                    now: { seat.clock }, pause: { seat.clock += $0; seat.paused?() })
+                    now: { seat.clock }, pause: { seat.clock += $0; seat.paused?() },
+                    keep: {
+                        guard seat.keeps else { throw Outcome.place }
+                        seat.kept.append($0)
+                        return "/pictures/\(seat.kept.count).png"
+                    },
+                    drop: { seat.dropped.append($0) })
     return (browser, seat, Session(link: Link(browser, now: { seat.clock }), desk: desk, chrome: chromeID, debugPort: 9222))
 }
 
@@ -156,12 +174,19 @@ func held() -> (Browser, Seat, Session) {
     return (browser, seat, session)
 }
 
+// A held tab whose page shows nothing protected (the usual one has a filled password field).
+func plain() -> (Browser, Seat, Session) {
+    let (browser, seat, session) = held()
+    browser.nodes.removeAll { $0["nodeId"] as? String == "11" }
+    return (browser, seat, session)
+}
+
 func sessionChecks() throws {
     // The protocol surface is a closed list.
     expect(Method.allCases.map(\.rawValue).sorted() == [
         "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "DOM.getContentQuads", "DOM.getNodeForLocation",
         "DOM.scrollIntoViewIfNeeded", "Emulation.setFocusEmulationEnabled", "Input.dispatchKeyEvent",
-        "Input.dispatchMouseEvent", "Input.insertText", "Page.enable", "Page.getLayoutMetrics", "Page.handleJavaScriptDialog",
+        "Input.dispatchMouseEvent", "Input.insertText", "Page.captureScreenshot", "Page.enable", "Page.getLayoutMetrics", "Page.handleJavaScriptDialog",
         "Page.setInterceptFileChooserDialog", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
         "Target.detachFromTarget", "Target.getTargets"])
 
@@ -333,7 +358,7 @@ func sessionChecks() throws {
         var number = 2
         for bad in ["", "hold", "hold https://example.com/app extra", "hold https://example.com/app?x", "observe", "observe h0",
                     "observe h01", "observe h2", "observe H1", "click h1", "click h1 0", "click h1 01", "click h1 1 2",
-                    "click h1 one", "type h1 1", "key h1 F5", "key h1 enter", "key h1", "close", "quit now", "bogus",
+                    "click h1 one", "type h1 1", "key h1 F5", "picture", "picture h2", "picture h1 x", "picture H1", "picture h1 ", "key h1 enter", "key h1", "close", "quit now", "bogus",
                     "observe h1 ", " observe h1", "key h1 Tab\u{7}", "type h1 2 a\u{7}b", "type h1 2 a\u{2028}b",
                     "type h1 2 a\u{200B}b", "type h1 3 " + String(repeating: "x", count: 2001)] {
             number += 1
@@ -424,7 +449,7 @@ func sessionChecks() throws {
     for (change, outcome) in [("gone", "TAB_GONE"), ("https://other.example/app", "LEFT_SITE"),
                               ("https://example.com:8443/app", "LEFT_SITE"), ("http://example.com/app", "LEFT_SITE"),
                               ("chrome://settings/", "LEFT_SITE")] {
-        for command in ["observe h1", "click h1 1", "type h1 2 hello", "key h1 Enter"] {
+        for command in ["observe h1", "click h1 1", "type h1 2 hello", "key h1 Enter", "picture h1"] {
             let (browser, _, session) = held()
             browser.order.insert("T0", at: 0)
             browser.pages["T0"] = ("https://example.com/app", nil)
@@ -961,18 +986,19 @@ func sessionChecks() throws {
         browser.silent = []
         var printed = [String]()
         for method in Method.allCases.map(\.rawValue) where method != "Target.detachFromTarget" {
-            let (browser, _, session) = held()
+            let (browser, _, session) = plain()
             browser.fail = [method]
-            for command in ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "open https://example.com/n", "close h1"] {
+            for command in ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n", "close h1"] {
                 printed += session.run(command)
             }
         }
         expect(!printed.joined().contains("secret") && !printed.joined().contains("private"))
-        expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|\[[0-9]+\] .*|heading .*|text .*)\z"#,
+        expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|PICTURE 800 600 /pictures/[0-9]+\.png|\[[0-9]+\] .*|heading .*|text .*)\z"#,
                                              options: .regularExpression) != nil })
     }
 
     watchChecks()
+    pictureChecks()
 }
 
 func popup(_ browser: Browser, _ id: String = "P1", opener: String? = "T1") {
@@ -1067,7 +1093,7 @@ func watchChecks() {
 
     // A window that comes after the reply is closed by the loop, focus is handed back then, nothing is printed, and
     // the next command, whatever it is, only carries the news.
-    let commands = ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "open https://example.com/n",
+    let commands = ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n",
                     "hold https://example.com/app", "close h1"]
     for next in commands + ["quit", "nonsense"] {
         let (browser, seat, session) = held()
@@ -1512,5 +1538,177 @@ func watchChecks() {
         let reply = session.run("observe h1")
         expect(reply.suffix(2) == ["DIALOG_DISMISSED", "DONE 4 OK"])
         expect(session.run("observe h1").suffix(2).first != "DIALOG_DISMISSED")
+    }
+}
+
+func pictureChecks() {
+    // The size of a PNG comes from its first chunk, and only from one that is shaped as it must be.
+    expect(pngSize(png()).map { [$0.width, $0.height] } == [800, 600] && pngSize(png(20_000, 1, more: 9)) != nil)
+    var odd = [png().prefix(32), Data(), Data("hello, this is certainly not a picture".utf8), png(0, 600), png(800, 0), png(20_001, 600), png(800, 20_001)]
+    for (at, byte) in [(0, 0x88), (7, 0x0B), (11, 14), (8, 1), (12, 0x4A), (15, 0x54)] as [(Int, UInt8)] {
+        var changed = png()
+        changed[at] = byte
+        odd.append(changed)
+    }
+    expect(odd.allSatisfy { pngSize($0) == nil })
+
+    // The protected-field rule looks at every node, and counts what it cannot look up as protected.
+    var asked = [Int]()
+    func rule(_ nodes: [Fields], secret: Set<Int> = []) -> Bool {
+        asked = []
+        return (try? guarded(nodes) { asked.append($0); return secret.contains($0) }) ?? true
+    }
+    expect(!rule([]) && !rule([ax("1", "textbox", "Note", backend: 8, value: "x"), ax("2", "button", "Go", backend: 9, value: "x")]) && asked == [8])
+    expect(rule([ax("1", "textbox", "Code", backend: 8, value: "123456")], secret: [8]))
+    expect(!rule([ax("1", "textbox", "Code", backend: 8), ax("2", "textbox", "Code", backend: 9, value: "")], secret: [8, 9]) && asked == [])
+    // Not listed by `observe`, hidden from it, without a parent, far down the page: all the same here.
+    expect(rule([ax("1", "textbox", "Code", backend: 8, value: "1", ignored: true)], secret: [8]))
+    expect(rule((1...450).map { (number: Int) in ax("t\(number)", "StaticText", "line") } + [ax("x", "searchbox", "Code", backend: 8, parent: "nowhere", value: "1")], secret: [8]))
+    for role in ["textbox", "searchbox", "combobox", "spinbutton", "slider"] {
+        expect(rule([ax("1", role, "Field", backend: 8, value: "1")], secret: [8]) && asked == [8])
+        expect(rule([ax("1", role, "Field", value: "1")]) && asked == [])
+    }
+    let many = (1...41).map { (number: Int) in ax("f\(number)", "textbox", "Field", backend: number, value: "v") }
+    expect(!rule(Array(many.prefix(40))) && asked.count == 40 && rule(many) && asked.count == 40)
+    expect(!rule((1...20_000).map { (number: Int) in ax("n\(number)", "StaticText", "line") })
+           && rule((1...20_001).map { (number: Int) in ax("n\(number)", "StaticText", "line") }))
+    rejects(.incomplete) { _ = try guarded([ax("1", "textbox", "Note", backend: 8, value: "x")]) { _ in throw Outcome.incomplete } }
+
+    // A picture: the tab and its fields are looked at, the capture is asked for with nothing but the format, both
+    // looks are repeated, and only then is it stored. Nothing is sent to the page.
+    do {
+        let (browser, seat, session) = plain()
+        seat.clock = 100
+        let start = browser.sent.count
+        expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/1.png", "DONE 3 OK"])
+        let look = ["Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode"]
+        expect(browser.names(from: start) == look + ["Page.captureScreenshot"] + look)
+        let capture = browser.sent[start + 3]
+        expect(capture.params.count == 1 && capture.params["format"] as? String == "png" && capture.session == "s-T1")
+        expect(seat.kept == [png()] && seat.dropped == [] && session.watchEnd == nil && seat.activated == [])
+        // The capture has 5 s; the looks before and after have the command's 15.
+        expect(Array(browser.deadlines.suffix(7)) == [115, 115, 115, 105, 115, 115, 115])
+    }
+    // Near the end of a command's time the capture gets what is left, never more.
+    do {
+        let (browser, seat, session) = plain()
+        seat.clock = 100
+        browser.hooks["Accessibility.getFullAXTree"] = { _, _ in if seat.kept.isEmpty, seat.clock == 100 { seat.clock = 112 } }
+        expect(session.run("picture h1").last == "DONE 3 OK")
+        expect(Array(browser.deadlines.suffix(7)) == [115, 115, 115, 115, 115, 115, 115])
+    }
+    // Refused before the capture is asked for: a protected field that holds a value, however it is marked, more
+    // fields than are asked about, a field that cannot be asked about.
+    for case_ in ["password", "one-time-code", "cc-number", "new-password", "ignored", "many", "no node", "unknown"] {
+        let (browser, seat, session) = plain()
+        switch case_ {
+        case "password": browser.dom[8] = element("INPUT", 8, ["type", "PASSWORD"])
+        case "ignored":
+            browser.nodes.append(ax("90", "textbox", "Hidden", backend: 90, value: "1", ignored: true))
+            browser.dom[90] = element("INPUT", 90, ["autocomplete", "one-time-code"])
+        case "many": for extra in 0..<40 { browser.nodes.append(ax("m\(extra)", "textbox", "More", backend: 8, value: "v")) }
+        case "no node": browser.nodes.append(ax("90", "textbox", "Loose", value: "1"))
+        case "unknown": browser.nodes.append(ax("90", "textbox", "Loose", backend: 90, value: "1"))
+        default: browser.dom[8] = element("INPUT", 8, ["type", "text", "autocomplete", "section-a " + case_])
+        }
+        // (A field Chrome cannot describe is not a stale element here: nobody named one.)
+        expect(session.run("picture h1") == [case_ == "unknown" ? "DONE 3 INCOMPLETE" : "DONE 3 PROTECTED_FIELD"])
+        expect(browser.count("Page.captureScreenshot") == 0 && seat.kept == [] && !session.over)
+    }
+    do {
+        let (browser, _, session) = held()
+        expect(session.run("picture h1") == ["DONE 3 PROTECTED_FIELD"] && browser.count("Page.captureScreenshot") == 0)
+        // An empty protected field shows nothing.
+        browser.nodes.removeAll { $0["nodeId"] as? String == "11" }
+        browser.nodes.append(ax("11", "textbox", "Password", backend: 11))
+        expect(session.run("picture h1").last == "DONE 4 OK")
+    }
+    // Refused after it: what came back is not a picture that can be stored. Nothing is stored, the session goes on.
+    let exact = png(more: (16 << 20) - 33).base64EncodedString()
+    expect(exact.utf8.count == 22_369_624)
+    let wrong: [Any?] = [nil, 7, "", "not base64 at all!", String(png().base64EncodedString().dropLast(4)) + "\n" + "AAAA",
+                         Data("hello, this is certainly not a picture".utf8).base64EncodedString(), png().prefix(32).base64EncodedString(),
+                         png(0, 600).base64EncodedString(), png(20_001, 600).base64EncodedString(),
+                         png(more: (16 << 20) - 30).base64EncodedString()]  // one more group of base64 than 16 MiB makes
+    for shot in wrong {
+        let (browser, seat, session) = plain()
+        browser.shot = shot
+        expect(session.run("picture h1") == ["DONE 3 INCOMPLETE"] && seat.kept == [] && !session.over)
+        browser.shot = exact
+        expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/1.png", "DONE 4 OK"] && seat.kept.first?.count == 16 << 20)
+    }
+    for trouble in ["silent", "fail", "garbage"] {
+        let (browser, seat, session) = plain()
+        if trouble == "silent" { browser.silent = ["Page.captureScreenshot"] }
+        if trouble == "fail" { browser.fail = ["Page.captureScreenshot"] }
+        if trouble == "garbage" { browser.garbage = ["Page.captureScreenshot"] }
+        let start = browser.sent.count
+        expect(session.run("picture h1") == ["DONE 3 INCOMPLETE"] && seat.kept == [] && !session.over)
+        expect(browser.names(from: start).last == "Page.captureScreenshot")
+    }
+    // What changed while the picture was taken: a value typed into a protected field, a page that went elsewhere,
+    // a tab that closed. The picture is dropped unstored.
+    for (change, outcome) in [("typed", "PROTECTED_FIELD"), ("left", "LEFT_SITE"), ("closed", "TAB_GONE")] {
+        let (browser, seat, session) = plain()
+        browser.hooks["Page.captureScreenshot"] = { browser, _ in
+            if change == "typed" { browser.dom[8] = element("INPUT", 8, ["autocomplete", "one-time-code"]) }
+            if change == "left" { browser.pages["T1"]?.url = "https://other.example/app" }
+            if change == "closed" { browser.pages["T1"] = nil }
+        }
+        expect(session.run("picture h1") == ["DONE 3 \(outcome)"] && seat.kept == [] && browser.count("Page.captureScreenshot") == 1)
+    }
+    // A picture that cannot be stored is an answer, not an ending.
+    do {
+        let (_, seat, session) = plain()
+        seat.keeps = false
+        expect(session.run("picture h1") == ["DONE 3 UNSAFE_FOLDER"] && !session.over)
+        seat.keeps = true
+        expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/1.png", "DONE 4 OK"])
+    }
+    // At most eight are kept: the ninth removes the first, but only once it is stored itself.
+    do {
+        let (_, seat, session) = plain()
+        for _ in 1...8 { expect(session.run("picture h1").last?.hasSuffix("OK") == true) }
+        expect(seat.dropped == [])
+        seat.keeps = false
+        expect(session.run("picture h1") == ["DONE 11 UNSAFE_FOLDER"] && seat.dropped == [])
+        seat.keeps = true
+        expect(session.run("picture h1").first == "PICTURE 800 600 /pictures/9.png" && seat.dropped == ["/pictures/1.png"])
+        expect(session.run("picture h1").first == "PICTURE 800 600 /pictures/10.png" && seat.dropped == ["/pictures/1.png", "/pictures/2.png"])
+        // And every ending removes what is left, once.
+        expect(session.run("quit") == ["DONE 14 OK"])
+        expect(seat.dropped == (1...10).map { "/pictures/\($0).png" })
+        expect(session.run("picture h1") == ["DONE 15 CHROME_UNAVAILABLE"] && seat.dropped.count == 10)
+    }
+    for ending in ["quit", "end", "idle", "undelivered", "gone", "gone idle", "closed", "tick", "lost", "popup", "shutdown gone"] {
+        let (browser, seat, session) = plain()
+        expect(session.run("picture h1").last == "DONE 3 OK" && session.run("picture h1").last == "DONE 4 OK" && seat.dropped == [])
+        switch ending {
+        case "quit": expect(session.run("quit") == ["DONE 5 OK"])
+        case "end": expect(pump(session, idleLimit: 600, now: { seat.clock }, next: scripted(seat, [{ .end }])))
+        case "idle": expect(pump(session, idleLimit: 600, now: { seat.clock }, next: scripted(seat, [])))
+        case "undelivered":
+            expect(pump(session, idleLimit: 600, now: { seat.clock }, next: scripted(seat, [{ .line("observe h1", answer: { _ in false }) }])))
+        case "gone":
+            seat.running = false
+            expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"])
+        case "gone idle": expect(!pump(session, idleLimit: nil, now: { seat.clock }, alive: { false }, next: scripted(seat, [])))
+        case "closed":
+            browser.closed = true
+            expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"])
+        case "tick":
+            expect(session.run("click h1 1").last == "DONE 5 OK")
+            seat.running = false
+            session.tick()
+        case "lost": expect(!pump(session, idleLimit: nil, now: { seat.clock }, next: scripted(seat, [{ .lost }])))
+        case "popup":
+            expect(session.run("click h1 1").last == "DONE 5 OK")
+            popup(browser)
+            session.tick()
+        default:
+            seat.running = false
+            rejects(.identity) { try session.shutdown() }
+        }
+        expect(session.over && seat.dropped == ["/pictures/1.png", "/pictures/2.png"])
     }
 }

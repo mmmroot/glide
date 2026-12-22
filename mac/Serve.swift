@@ -50,12 +50,17 @@ func pump(_ session: Session, idleLimit: TimeInterval?, now: () -> TimeInterval,
         else { break }
         guard let item = next(wait) else {
             // Nothing arrived: the window check if one is owed, otherwise a look at whether Chrome is still there.
-            if session.watchEnd != nil { session.tick() } else if !session.over, !alive() { return false }
+            if session.watchEnd != nil { session.tick() } else if !session.over, !alive() {
+                session.abandon()
+                return false
+            }
             continue
         }
         guard case let .line(line, answer) = item else {
-            if case .lost = item { return false }
-            break
+            guard case .lost = item else { break }
+            // Nothing is sent to a Chrome that is gone, but what the session stored on this Mac is removed.
+            session.abandon()
+            return false
         }
         guard answer(session.run(line)) else { break }
         if let idleLimit { idleDeadline = now() + idleLimit }
@@ -139,6 +144,135 @@ func keptFolder(parent: String, create: Bool, owner: uid_t = getuid()) throws ->
     if create, keptParent(parent, owner: owner) { mkdir(parent + "/Glide", 0o700) }
     guard keptFolderIdentity(parent: parent, owner: owner) != nil else { throw Outcome.place }
     return parent + "/Glide"
+}
+
+// Pictures of held tabs: `<parent>/Glide/pictures`, 0700, one 0600 file each. A picture is a page of the owner's
+// signed-in browser, so every step goes through a descriptor of a folder that was checked, the folder is checked
+// again before each picture, and a picture leaves the folder only by being removed.
+final class Pictures {
+    private let parent: String
+    private let owner: uid_t
+    private var folder: Int32 = -1
+    private var path: String { parent + "/Glide/pictures" }
+    private static let form = #"\Ap-[1-9][0-9]{0,9}-[0-9a-f]{16}\.png\z"#
+
+    init(parent: String, owner: uid_t = getuid()) {
+        self.parent = parent
+        self.owner = owner
+    }
+
+    deinit { if folder >= 0 { close(folder) } }
+
+    // A real directory of this user with exactly 0700, as the opened descriptor says.
+    private func sound(_ fd: Int32) -> (device: dev_t, inode: ino_t)? {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner,
+              info.st_mode & 0o7777 == 0o700 else { return nil }
+        return (info.st_dev, info.st_ino)
+    }
+
+    // The folder held open is still sound, and both names still lead to it: `Glide` passes its own look, and
+    // `pictures` in it is this very directory, not a link to it.
+    private func holds() -> Bool {
+        var named = stat()
+        guard folder >= 0, let mine = sound(folder), keptFolderIdentity(parent: parent, owner: owner) != nil,
+              lstat(path, &named) == 0, named.st_mode & S_IFMT == S_IFDIR else { return false }
+        return (named.st_dev, named.st_ino) == mine
+    }
+
+    // The checked folder, opened on first use and again after it stopped holding. (`step` is called once `Glide`
+    // is open and once `pictures` is; tests change the folders there.)
+    private func opened(step: (String) -> Void) throws -> Int32 {
+        if holds() { return folder }
+        if folder >= 0 { close(folder) }
+        folder = -1
+        // The socket's path limit applies here too: one rule for the folder, whatever is put in it.
+        let glide = open(try keptFolder(parent: parent, create: true, owner: owner), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard glide >= 0 else { throw Outcome.place }
+        defer { close(glide) }
+        step("glide")
+        // Nothing is made in a folder that is not the one the name leads to.
+        guard let home = sound(glide), let named = keptFolderIdentity(parent: parent, owner: owner), named == home
+        else { throw Outcome.place }
+        guard mkdirat(glide, "pictures", 0o700) == 0 || errno == EEXIST else { throw Outcome.place }
+        let fd = openat(glide, "pictures", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Outcome.place }
+        folder = fd
+        step("pictures")
+        guard holds() else {
+            close(fd)
+            folder = -1
+            throw Outcome.place
+        }
+        sweep()
+        return fd
+    }
+
+    // Stores one picture and answers its path. The name cannot be guessed and the file is never an existing one.
+    func save(_ data: Data, step: (String) -> Void = { _ in }) throws -> String {
+        let fd = try opened(step: step)
+        var random = [UInt8](repeating: 0, count: 8)
+        arc4random_buf(&random, random.count)
+        let name = "p-\(getpid())-" + random.map { String(format: "%02x", $0) }.joined() + ".png"
+        let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw Outcome.place }
+        var whole = !data.isEmpty
+        if whole {
+            whole = data.withUnsafeBytes { bytes in
+                var done = 0
+                while done < bytes.count {
+                    let count = write(file, bytes.baseAddress! + done, bytes.count - done)
+                    if count < 0, errno == EINTR { continue }
+                    guard count > 0 else { return false }
+                    done += count
+                }
+                return true
+            }
+        }
+        // A picture that is not whole is not left behind.
+        guard close(file) == 0, whole else {
+            unlinkat(fd, name, 0)
+            throw Outcome.place
+        }
+        return path + "/" + name
+    }
+
+    // Removes a picture this process stored. Any other path, and any other name, is left alone.
+    func remove(_ picture: String) {
+        let name = String(picture.dropFirst(path.count + 1))
+        guard folder >= 0, picture == path + "/" + name, name.hasPrefix("p-\(getpid())-"),
+              name.range(of: Pictures.form, options: .regularExpression) != nil else { return }
+        unlinkat(folder, name, 0)
+    }
+
+    // What a session that was killed left behind: ordinary files of this user, named as `save` names them, whose
+    // process is no longer running. Files of a running process (another session) and everything else stay.
+    private func sweep() {
+        // (A copy of the descriptor: closing the listing must not close the folder.)
+        let copy = dup(folder)
+        guard copy >= 0, let listing = fdopendir(copy) else {
+            if copy >= 0 { close(copy) }
+            return
+        }
+        defer { closedir(listing) }
+        rewinddir(listing)
+        var stale = [String]()
+        while stale.count < 1000, let entry = readdir(listing) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            guard name.range(of: Pictures.form, options: .regularExpression) != nil,
+                  let pid = pid_t(name.split(separator: "-")[1]), pid > 0, pid != getpid(),
+                  kill(pid, 0) != 0, errno == ESRCH else { continue }
+            stale.append(name)
+        }
+        for name in stale {
+            var info = stat()
+            guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == owner else { continue }
+            unlinkat(folder, name, 0)
+        }
+    }
 }
 
 private func socketAddress(_ path: String) -> sockaddr_un {
