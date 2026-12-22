@@ -206,8 +206,9 @@ def done(line):
 
 def entries(tab):
     """The entries of this game, anyone's, in the site's public list of transactions."""
-    return Counter(line.split('] ', 1)[1] for line in done('observe ' + tab)
-                   if re.match(r'\[\d+\] link "\d\d:\d\d game .* to .*twetris', line, re.I))
+    # (After the closing quote Glide tells the link's state, such as `focused`. That is not part of the entry.)
+    found = (re.match(r'\[\d+\] (link "\d\d:\d\d game .* to .*twetris.*")', line, re.I) for line in done('observe ' + tab))
+    return Counter(entry.group(1) for entry in found if entry)
 
 
 class Game:
@@ -247,7 +248,12 @@ class Game:
         return all(found(name, at) for name, at in names.items())
 
     def ready(self):
-        picture = self.picture()
+        try:
+            picture = self.picture()
+        except Stop as reason:
+            if str(reason).endswith(' READ_INSTEAD'):
+                return False  # The game is still loading: nothing is drawn yet.
+            raise
         self.size, self.place = picture.size, area(picture.size, picture.getpixel)
         return self.place is not None and self.shows(picture, PLAY_FREE)
 

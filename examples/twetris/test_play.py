@@ -112,6 +112,9 @@ assert sum(before.values()) == 1
 # The number of a line is not part of the entry; the same number of entries can still hold a new one.
 replies[:] = [listed % 9, 'DONE 2 OK']
 assert not play.entries('h1') - before
+# Nor is its state.
+replies[:] = [listed % 7 + ' focused', 'DONE 2 OK']
+assert play.entries('h1') == before
 replies[:] = [listed.replace('15:06', '15:07') % 7, 'DONE 3 OK']
 assert play.entries('h1') - before
 replies[:] = [listed % 7, listed % 8, 'DONE 3 OK']  # The same entry a second time is a new one.

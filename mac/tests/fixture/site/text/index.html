@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Glide text page</title></head>
+<body>
+<h1>Glide text page</h1>
+<label><input type="checkbox" id="box"> Box</label>
+<label><input type="radio" name="r" checked> Radio</label>
+<button type="button" id="toggle" aria-pressed="false">Toggle</button>
+<button type="button" id="menu" aria-expanded="false">Menu</button>
+<div role="tablist"><button role="tab" aria-selected="true" type="button">First tab</button><button role="tab" aria-selected="false" type="button">Second tab</button></div>
+<label>Wrong <input type="text" aria-invalid="true"></label>
+<label>Choice <select id="choice"><option>one</option><option>two</option></select></label>
+<button type="button" id="later">Later</button>
+<p id="told">nothing yet</p>
+<button type="button" id="restless">Restless</button>
+<p id="clock">still</p>
+<img alt="A named picture" width="20" height="20" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+<p id="long"></p>
+<p><a href="../more/">Same tab link</a></p>
+<div id="drawn"></div>
+<ol id="rows"></ol>
+<script>
+long.textContent = 'word '.repeat(60) + 'end of the long text';
+rows.innerHTML = Array.from({length: 700}, (_, i) => `<li><button type="button">Row ${i + 1}</button></li>`).join('');
+toggle.onclick = () => toggle.setAttribute('aria-pressed', toggle.getAttribute('aria-pressed') !== 'true');
+menu.onclick = () => { menu.setAttribute('aria-expanded', 'true'); setTimeout(() => menu.insertAdjacentHTML('afterend', '<button type="button">New item</button>'), 150); };
+later.onclick = () => setTimeout(() => { told.textContent = 'it came'; }, 700);
+let timer;
+restless.onclick = () => { if (timer) { clearInterval(timer); timer = 0; } else timer = setInterval(() => { clock.textContent = 'tick ' + performance.now(); }, 40); };
+rows.onclick = e => { told.textContent = 'pressed ' + e.target.textContent; };
+const parts = {canvas: '<canvas aria-label="Board" width="40" height="40"></canvas>', video: '<video controls width="80" height="60"></video>',
+               svg: '<svg role="img" aria-label="Chart" width="40" height="40"><rect width="9" height="9"/></svg>',
+               hidden: '<canvas aria-hidden="true" width="40" height="40"></canvas>', plain: '<canvas width="40" height="40"></canvas>'};
+addEventListener('hashchange', () => { drawn.innerHTML = parts[location.hash.slice(1)] || ''; });
+</script>
+</body>
+</html>
