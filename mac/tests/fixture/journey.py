@@ -2,7 +2,7 @@
 """Times a fixed journey through `glide-chrome session` on the offline fixture. Evidence only, never a gate.
 
     mac/tests/fixture/serve.sh 47613 &
-    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture] [script]
+    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture] [script] [text]
 
 It talks only to the session's standard input and output and names only the loopback fixture. With `serve` it
 starts a kept session (`glide-chrome serve`) instead and hands it every command with its own `glide-chrome send`,
@@ -26,12 +26,16 @@ page lists what arrived. The half of the frame that the page covers, and a fille
 With `script` it evaluates expressions in the canvas page and in its sandboxed frame: `read` must answer the page's
 data and must be refused by Chrome for everything that has an effect, with the page unchanged; `script` changes a
 drop-down and waits for a promise. With `popup` as well, the window is opened by a `script` instead of the button.
+
+With `text` it does a whole task without a picture: it reads the states of controls, finds a control 700 rows down and
+clicks it, and is told what each step changed (`changes`), also when that comes later, on a page that never rests and
+after a link; and `picture` must be refused until something is drawn.
 """
 import atexit, os, re, stat, statistics, subprocess, sys, time
 
 binary, port, modes = sys.argv[1], int(sys.argv[2]), set(sys.argv[3:])
-if modes - {'popup', 'serve', 'picture', 'script'}:
-    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture] [script]')
+if modes - {'popup', 'serve', 'picture', 'script', 'text'}:
+    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture] [script] [text]')
 kept = 'serve' in modes
 page = f'http://127.0.0.1:{port}/fixture/'
 
@@ -264,12 +268,74 @@ def scripts(tab):
     return f'script: {len(effects)} of {len(effects)} side effects refused for read and the page unchanged; drop-down changed, promise awaited, endless loop ended after {slow:.0f} ms, a page that left: {lines[0]}; median ms {statistics.median(took):.1f}'
 
 
+def texts():
+    """A task from text alone; answers a line of evidence."""
+    tab = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/text/')[0][0]).group(0)
+    for _ in range(40):
+        listing = must(f'observe {tab}')[0]
+        if len(listing) > 400:
+            break
+        time.sleep(0.05)
+    told = '\n'.join(listing)
+    for form in ('checkbox "Box" unchecked', 'radio "Radio" checked', 'button "Toggle" unpressed', 'button "Menu" collapsed',
+                 'tab "First tab" selected', 'textbox "Wrong" invalid', 'image "A named picture"', 'end of the long text'):
+        if form not in told:
+            sys.exit(f'text: not told: {form}')
+    if not re.fullmatch(r'TRUNCATED 401 \d+', listing[-2]) or 'Row 700' in told:
+        sys.exit(f'text: {listing[-2]}')
+    took = []
+
+    def step(name, *want, exact=True):
+        must(f'click {tab} {control(must(f"find {tab} {name}")[0], name)}')
+        lines, ms = must(f'changes {tab}')
+        took.append(ms)
+        came = [re.sub(r'\[\d+\] ', '', line) for line in lines[:-1] if not line.endswith(' focused')]
+        if [line for line in want if line not in came] or exact and len(came) > len(want) + 3:  # (what the step before left, and its focus)
+            sys.exit(f'text: after {name}: {came}')
+        return ms
+
+    step('Box')
+    if not any('"Box" checked' in line for line in must(f'find {tab} Box')[0]):
+        sys.exit('text: Box is not told as checked')
+    step('Row 700', '- text "nothing yet"', '+ text "pressed Row 700"')
+    step('Toggle')
+    if not any('"Toggle" pressed' in line for line in must(f'find {tab} Toggle')[0]):
+        sys.exit('text: Toggle is not told as pressed')
+    step('Menu', '+ button "New item"')
+    late = step('Later', '+ text "it came"')
+    restless = step('Restless', 'STILL_CHANGING', exact=False)
+    must(f'click {tab} {control(must(f"find {tab} Restless")[0], "Restless")}')
+    run(f'changes {tab}')
+    lines, still = must(f'changes {tab}')
+    if lines[0] != 'NO_CHANGES':
+        sys.exit(f'text: a page at rest: {lines[:3]}')
+    seen = {}
+    for part in ('none', 'svg', 'gone', 'dot', 'hidden', 'canvas', 'plain', 'video'):
+        # (The page itself puts the part in; `script` only changes the page's address after the #.)
+        must(f'script {tab} (location.hash = "{part}", 1)')
+        time.sleep(0.2)
+        named = [line for line in must(f'changes {tab}')[0] if line.startswith('+ drawn') or line.startswith('+ image')]
+        seen[part] = (named, run(f'picture {tab}')[0][-1].split(' ')[-1])
+    for part, want in {'none': 'READ_INSTEAD', 'svg': 'READ_INSTEAD', 'gone': 'READ_INSTEAD', 'dot': 'READ_INSTEAD', 'hidden': 'OK', 'canvas': 'OK', 'plain': 'OK', 'video': 'OK'}.items():
+        if seen[part][1] != want:
+            sys.exit(f'text: picture with {part}: {seen}')
+    must(f'click {tab} {control(must(f"find {tab} Same tab link")[0], "Same tab link")}')
+    lines = must(f'changes {tab}')[0]
+    if lines[0] != 'NEW PAGE' or len(lines) < 3:
+        sys.exit(f'text: after a link: {lines[:3]}')
+    run(f'close {tab}')
+    return (f'text: 700 rows down found and clicked without a picture; changes told in {statistics.median(took):.0f} ms (median), {late:.0f} ms '
+            f'when they come 700 ms later, {restless:.0f} ms on a page that never rests, {still:.0f} ms when there are none; {seen}')
+
+
 first = session.stdout.readline().strip()
 if first != 'READY':
     sys.exit('session: ' + first)
 time.sleep(1)  # whoever answered Chrome's window may be handing focus back
 before = front()
 pictures, pictured, pointed, framed, scripted = [], '', '', '', ''
+if 'text' in modes:
+    print(texts() + f'; frontmost application {"unchanged" if front() == before else "CHANGED"}')
 if 'script' in modes:
     canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
     for _ in range(40):
@@ -310,7 +376,7 @@ if 'picture' in modes:
     if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
         sys.exit(f'picture with a filled one-time-code field: {refused[-1]}')
     run(f'close {canvas}')
-    # A page with a link and no field gives a picture; pages with a filled password or card field do not.
+    # A page that draws nothing is read instead; pages with a filled password or card field say so first.
     for other in ('more', 'secret', 'card'):
         tab = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/{other}/')[0][0]).group(0)
         for _ in range(40):
@@ -318,9 +384,7 @@ if 'picture' in modes:
                 break
             time.sleep(0.05)
         answer = run(f'picture {tab}')[0]
-        if other == 'more' and answer[-1].endswith(' OK'):
-            pictures.append(re.fullmatch(r'PICTURE \d+ \d+ (/.+\.png)', answer[0]).group(1))
-        elif answer[-1].split(' ')[-1] != 'PROTECTED_FIELD' or other == 'more':
+        if answer[-1].split(' ')[-1] != ('READ_INSTEAD' if other == 'more' else 'PROTECTED_FIELD'):
             sys.exit(f'picture of the {other} page: {answer[-1]}')
         run(f'close {tab}')
     pictured = f'pictures (ms, size, bytes): {took}; refused with a filled code, password and card field; frontmost application {"unchanged" if front() == before else "CHANGED"}'

@@ -34,6 +34,7 @@ enum Outcome: String, Error {
     case focusTaken = "FOCUS_TAKEN"
     case protectedStore = "PROTECTED_STORE"
     case scriptFailed = "SCRIPT_FAILED"
+    case readInstead = "READ_INSTEAD"
 }
 
 // One grammar for every route: a public HTTPS page with no query, fragment, port or userinfo.
