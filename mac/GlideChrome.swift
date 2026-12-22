@@ -232,26 +232,6 @@ private final class Socket: Wire {
     func stop() { task.cancel(with: .goingAway, reason: nil) }
 }
 
-// True when the given process itself listens for TCP connections on 127.0.0.1 at the port.
-private func listens(_ pid: pid_t, on port: Int) -> Bool {
-    let stride = MemoryLayout<proc_fdinfo>.stride
-    let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-    guard size > 0 else { return false }
-    var files = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 64)
-    let used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &files, Int32(files.count * stride))
-    for file in files.prefix(max(0, Int(used)) / stride) where file.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
-        var info = socket_fdinfo()
-        let length = Int32(MemoryLayout<socket_fdinfo>.size)
-        guard proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
-              info.psi.soi_kind == SOCKINFO_TCP else { continue }
-        let tcp = info.psi.soi_proto.pri_tcp
-        if tcp.tcpsi_state == TSI_S_LISTEN, Int32(tcp.tcpsi_ini.insi_vflag) & INI_IPV4 != 0,
-           tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr == INADDR_LOOPBACK.bigEndian,
-           Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))) == port { return true }
-    }
-    return false
-}
-
 private func say(_ lines: [String]) -> Bool {
     (try? FileHandle.standardOutput.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))) != nil
 }
@@ -272,7 +252,12 @@ private func runSession() throws {
             guard chrome.matches(now.application) else { throw Outcome.identity }
             return identity
         },
-        front: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+        front: {
+            // The workspace learns of app switches through the main run loop, which nothing else here services.
+            // Measured: without this line the answer never changes for the life of the process.
+            for _ in 0..<64 where CFRunLoopRunInMode(.defaultMode, 0, true) != .handledSource { break }
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier
+        },
         activate: { NSRunningApplication(processIdentifier: $0)?.activate() ?? false },
         now: { ProcessInfo.processInfo.systemUptime },
         pause: { Thread.sleep(forTimeInterval: $0) })

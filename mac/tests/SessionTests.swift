@@ -18,7 +18,7 @@ final class Browser: Wire {
     var queue = [String]()
     var created = 0
     var closed = false
-    var keepsTabs = false
+    var success: Any? = true
     var scroll = 0.0
     var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0]
     var deadlines = [TimeInterval]()
@@ -54,7 +54,8 @@ final class Browser: Wire {
             pages["N\(created)"] = (params["url"] as! String, nil)
             result["targetId"] = "N\(created)"
         case "Target.closeTarget":
-            if keepsTabs { result["success"] = false } else { pages[params["targetId"] as! String] = nil }
+            if let success { result["success"] = success }
+            if success as? Bool == true { pages[params["targetId"] as! String] = nil }
         case "Page.getLayoutMetrics":
             result["cssLayoutViewport"] = ["pageX": 0, "pageY": scroll, "clientWidth": 800, "clientHeight": 600]
             result["cssVisualViewport"] = view
@@ -138,7 +139,7 @@ func world() -> (Browser, Seat, Session) {
                     front: { seat.front },
                     activate: { seat.activated.append($0); if seat.restores { seat.front = $0 }; return seat.restores },
                     now: { seat.clock }, pause: { seat.clock += $0 })
-    return (browser, seat, Session(link: Link(browser), desk: desk, chrome: chromeID, debugPort: 9222))
+    return (browser, seat, Session(link: Link(browser, now: { seat.clock }), desk: desk, chrome: chromeID, debugPort: 9222))
 }
 
 func held() -> (Browser, Seat, Session) {
@@ -206,9 +207,53 @@ func sessionChecks() throws {
     expect(!protected(["type": "text", "autocomplete": "email"]) && !protected([:]))
     expect(protected(["autocomplete": "one-time-code\t"]) && protected(["autocomplete": "shipping\ncc-number"]))
 
+    // The port check wants a TCP socket of that very process, listening, on 127.0.0.1.
+    do {
+        func socketOn(_ family: Int32, listening: Bool) -> (Int32, Int) {
+            let fd = socket(family, SOCK_STREAM, 0)
+            var port = 0
+            if family == AF_INET {
+                var address = sockaddr_in()
+                address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                address.sin_family = sa_family_t(AF_INET)
+                address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    expect(bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0) } }
+                port = Int(UInt16(bigEndian: address.sin_port))
+            } else {
+                var address = sockaddr_in6()
+                address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                address.sin6_family = sa_family_t(AF_INET6)
+                address.sin6_addr = in6addr_loopback
+                var length = socklen_t(MemoryLayout<sockaddr_in6>.size), only: Int32 = 1
+                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, socklen_t(MemoryLayout<Int32>.size))
+                withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    expect(bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0) } }
+                port = Int(UInt16(bigEndian: address.sin6_port))
+            }
+            if listening { expect(listen(fd, 1) == 0) }
+            return (fd, port)
+        }
+        let (open4, port4) = socketOn(AF_INET, listening: true)
+        let (bound, quiet) = socketOn(AF_INET, listening: false)
+        let (open6, port6) = socketOn(AF_INET6, listening: true)
+        expect(listens(getpid(), on: port4))
+        expect(!listens(getpid(), on: quiet) && !listens(getpid(), on: port6) && !listens(getpid(), on: port4 == 65535 ? 1024 : port4 + 1))
+        expect(!listens(1, on: port4) && !listens(getppid(), on: port4))
+        for fd in [open4, bound, open6] { close(fd) }
+        expect(!listens(getpid(), on: port4))
+    }
+
     // The link answers errors with fixed outcomes and handles events only for its own sessions.
     do {
-        let browser = Browser(), link = Link(browser)
+        var clock = 0.0
+        let browser = Browser(), link = Link(browser, now: { clock })
+        // Once the time is up nothing more is sent.
+        clock = 1
+        rejects(.incomplete) { _ = try link.call(.targets, until: 1) }
+        expect(browser.sent.isEmpty)
+        clock = 0
         browser.fail = ["Target.getTargets"]
         rejects(.incomplete) { _ = try link.call(.targets, until: 1) }
         browser.fail = []
@@ -412,8 +457,8 @@ func sessionChecks() throws {
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
         expect(Array(browser.names(from: start).prefix(14)) == [
-            "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.describeNode",
-            "DOM.scrollIntoViewIfNeeded", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
+            "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.describeNode",
+            "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
             "DOM.getNodeForLocation", "Target.getTargets", "Target.getTargets",
             "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
@@ -518,6 +563,36 @@ func sessionChecks() throws {
         expect(session.run("click h1 1").last == "DONE 3 \(outcome)")
         expect(browser.count("Input.") == (outcome == "OK" ? 3 : 0))
     }
+    // Scrolling the control into view runs page script. Whatever it changes is seen before the click.
+    for (trick, outcome) in [("formtarget", "OPENS_TAB"), ("form", "OPENS_TAB"), ("renamed", "STALE"), ("nested", "OPENS_TAB")] {
+        let (browser, _, session) = held()
+        browser.hooks["DOM.scrollIntoViewIfNeeded"] = { browser, _ in
+            switch trick {
+            case "formtarget": browser.dom[7] = element("BUTTON", 7, ["formtarget", "_blank"], children: [element("#text", 70)])
+            case "form": browser.dom[1] = element("FORM", 1, ["target", "_blank"])
+            case "renamed": browser.nodes[1]["name"] = ["value": "Delete everything"]
+            default: browser.dom[7] = element("DIV", 7, [], children: [element("A", 71, ["target", "x"], children: [element("#text", 70)])])
+            }
+        }
+        expect(session.run("click h1 1") == ["DONE 3 \(outcome)"] && browser.count("Input.") == 0)
+    }
+    // A control that cannot be scrolled to is not clicked; if it is also no longer what was listed, that is what is said.
+    do {
+        let (browser, _, session) = held()
+        browser.fail = ["DOM.scrollIntoViewIfNeeded"]
+        expect(session.run("click h1 1") == ["DONE 3 INCOMPLETE"] && browser.count("Input.") == 0)
+        browser.nodes[1]["ignored"] = true
+        expect(session.run("click h1 1") == ["DONE 4 STALE"])
+    }
+    // The walk must end at the page itself: a loose branch or a parent that is not a name refuses.
+    for trick in ["detached", "numeric"] {
+        let (browser, _, session) = held()
+        browser.nodes[1] = ax("2", "button", "Add one", backend: 7, parent: "c1", children: ["20"])
+        var loose = ax("c1", "generic", parent: nil, ignored: true)
+        if trick == "numeric" { loose["parentId"] = 1 }
+        browser.nodes.append(loose)
+        expect(session.run("click h1 1") == ["DONE 3 OPENS_TAB"] && browser.count("Input.") == 0)
+    }
     // The walk up the page must reach the top: a very deep or broken chain refuses.
     for (depth, broken, outcome) in [(200, false, "OK"), (300, false, "OPENS_TAB"), (3, true, "OPENS_TAB")] {
         let (browser, _, session) = held()
@@ -593,6 +668,24 @@ func sessionChecks() throws {
         expect(session.run("type h1 2 hello") == (trick == "popup" ? ["FOCUS RESTORED"] : []) + ["DONE 3 \(outcome)"])
         expect(browser.count("Input.") == 0 && browser.count("DOM.focus") == 1)
         if trick == "popup" { expect(browser.pages["P1"] == nil && seat.activated == [900] && session.over) }
+    }
+
+    // A window opened by the focus step is dealt with even when that step then fails or the tab has left.
+    for trick in ["password", "readonly", "left", "gone"] {
+        let (browser, seat, session) = held()
+        browser.hooks["DOM.focus"] = { browser, _ in
+            browser.order.append("P1")
+            browser.pages["P1"] = ("https://ads.example/", "T1")
+            seat.front = 45
+            switch trick {
+            case "password": browser.dom[8] = element("INPUT", 8, ["type", "password"])
+            case "readonly": browser.nodes[3] = ax("3", "textbox", "Note", backend: 8, value: "x", props: ["readonly": true])
+            case "left": browser.pages["T1"]?.url = "https://other.example/"
+            default: browser.pages["T1"] = nil
+            }
+        }
+        expect(session.run("type h1 2 hello") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
+        expect(browser.count("Input.") == 0 && browser.pages["P1"] == nil && seat.activated == [900] && session.over)
     }
 
     // key: a fixed table.
@@ -709,23 +802,25 @@ func sessionChecks() throws {
         expect(session.run("hold https://example.com/app") == ["HELD h4", "DONE 7 OK"])
         // Leaving a tab the session opened accepts its leave-page prompt; nothing else is ever accepted.
         // A tab Chrome did not close keeps its handle.
-        browser.keepsTabs = true
-        expect(session.run("close h2") == ["DONE 8 INCOMPLETE"] && session.run("observe h2").last == "DONE 9 OK")
-        browser.keepsTabs = false
+        for answer in [false, nil, "true"] as [Any?] {
+            browser.success = answer
+            expect(session.run("close h2").last?.hasSuffix(" INCOMPLETE") == true && session.run("observe h2").last?.hasSuffix(" OK") == true)
+        }
+        browser.success = true
         // The held tab and the other opened tab ask at the same moment: only the tab being closed is let go.
         browser.events["Target.closeTarget"] = [leaving("s-T1"), leaving("s-N2"), leaving("s-N1")]
-        expect(session.run("close h2") == ["CLOSED", "DIALOG_DISMISSED", "DIALOG_DISMISSED", "DONE 10 OK"])
+        expect(session.run("close h2") == ["CLOSED", "DIALOG_DISMISSED", "DIALOG_DISMISSED", "DONE 14 OK"])
         expect(browser.sent.filter { $0.method == "Page.handleJavaScriptDialog" }.map { $0.params["accept"] as? Bool } == [false, false, false, true])
         expect(browser.pages["N1"] == nil)
         browser.fail = ["Target.detachFromTarget"]
         browser.events["Target.closeTarget"] = [leaving("s-T1"), leaving("s-N2")]
         browser.events["Target.detachFromTarget"] = [leaving("s-T1"), leaving("s-N2")]
-        expect(session.run("quit").last == "DONE 11 OK" && session.over)
+        expect(session.run("quit").last == "DONE 15 OK" && session.over)
         let answers = browser.sent.filter { $0.method == "Page.handleJavaScriptDialog" }.dropFirst(4)
         // Only the opened tab is let go, and only by the exchange that closes it.
         expect(answers.count == 4 && answers.filter { $0.params["accept"] as? Bool == true }.map(\.session) == ["s-N2"])
         expect(browser.pages["N2"] == nil && browser.pages["T1"] != nil)
-        expect(browser.sent.filter { $0.method == "Target.closeTarget" }.compactMap { $0.params["targetId"] as? String } == ["N1", "N1", "N2"])
+        expect(browser.sent.filter { $0.method == "Target.closeTarget" }.compactMap { $0.params["targetId"] as? String } == ["N1", "N1", "N1", "N1", "N2"])
     }
 
     // Handle numbers keep working however many tabs a long session has opened.

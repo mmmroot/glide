@@ -77,6 +77,26 @@ func ownedSmallFile(_ path: String) throws -> String {
     return text
 }
 
+// True when the given process itself listens for TCP connections on 127.0.0.1 at the port.
+func listens(_ pid: pid_t, on port: Int) -> Bool {
+    let stride = MemoryLayout<proc_fdinfo>.stride
+    let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard size > 0 else { return false }
+    var files = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 64)
+    let used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &files, Int32(files.count * stride))
+    for file in files.prefix(max(0, Int(used)) / stride) where file.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+        var info = socket_fdinfo()
+        let length = Int32(MemoryLayout<socket_fdinfo>.size)
+        guard proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
+              info.psi.soi_kind == SOCKINFO_TCP else { continue }
+        let tcp = info.psi.soi_proto.pri_tcp
+        if tcp.tcpsi_state == TSI_S_LISTEN, Int32(tcp.tcpsi_ini.insi_vflag) & INI_IPV4 != 0,
+           tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr == INADDR_LOOPBACK.bigEndian,
+           Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))) == port { return true }
+    }
+    return false
+}
+
 protocol Wire: AnyObject {
     func send(_ text: String, until deadline: TimeInterval) throws
     func receive(until deadline: TimeInterval) throws -> String
@@ -89,10 +109,16 @@ final class Link {
     var managed = Set<String>()
     var notes = [String]()
     var leaving: String?
+    private let now: () -> TimeInterval
 
-    init(_ wire: Wire) { self.wire = wire }
+    init(_ wire: Wire, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.wire = wire
+        self.now = now
+    }
 
     private func post(_ method: Method, _ params: Fields, _ session: String?, _ deadline: TimeInterval) throws -> Int {
+        // A step that ran out of time sends nothing more.
+        guard now() < deadline else { throw Outcome.incomplete }
         last += 1
         var frame: Fields = ["id": last, "method": method.rawValue, "params": params]
         if let session { frame["sessionId"] = session }
@@ -352,7 +378,7 @@ final class Session {
             link.leaving = handle.owned ? handle.channel : nil
             defer { link.leaving = nil }
             if handle.owned {
-                guard try link.call(.shut, ["targetId": handle.target], until: deadline)["success"] as? Bool != false
+                guard try link.call(.shut, ["targetId": handle.target], until: deadline)["success"] as? Bool == true
                 else { throw Outcome.incomplete }
             } else { _ = try link.call(.detach, ["sessionId": handle.channel], until: deadline) }
             link.managed.remove(handle.channel)
@@ -380,9 +406,13 @@ final class Session {
     // No step reaches a tab that is gone or that now shows another origin than the one the operator named.
     private func prove(_ handle: Handle) throws -> [Tab] {
         let all = try tabs()
+        try check(handle, all)
+        return all
+    }
+
+    private func check(_ handle: Handle, _ all: [Tab]) throws {
         guard let tab = all.first(where: { $0.id == handle.target }) else { throw Outcome.gone }
         guard Origin(tab.url) == handle.origin else { throw Outcome.leftSite }
-        return all
     }
 
     private func adopt(_ target: String, _ origin: Origin, owned: Bool) throws -> Int {
@@ -448,11 +478,15 @@ final class Session {
     }
 
     // The numbered element must still be the same thing the operator saw.
-    private func locate(_ handle: Handle, _ index: String) throws -> (Element, Fields, [Fields]) {
+    private func chosen(_ handle: Handle, _ index: String) throws -> Element {
         guard index.range(of: #"\A[1-9][0-9]{0,3}\z"#, options: .regularExpression) != nil, let number = Int(index)
         else { throw Outcome.arguments }
         guard number <= handle.elements.count else { throw Outcome.stale }
-        let element = handle.elements[number - 1], nodes = try tree(handle)
+        return handle.elements[number - 1]
+    }
+
+    private func locate(_ handle: Handle, _ index: String) throws -> (Element, Fields, [Fields]) {
+        let element = try chosen(handle, index), nodes = try tree(handle)
         guard let node = nodes.first(where: { $0["backendDOMNodeId"] as? Int == element.backend && $0["ignored"] as? Bool != true }),
               text(node, "role") == element.role, text(node, "name") == element.name else { throw Outcome.stale }
         return (element, node, nodes)
@@ -461,7 +495,11 @@ final class Session {
     private func click(_ token: String, _ index: String) throws -> [String] {
         let (_, handle) = try held(token)
         _ = try prove(handle)
+        // Scrolling runs page script, so it comes first: nothing that is checked below can change before the click.
+        let backend = try chosen(handle, index).backend
+        let scrolled = Result { try link.call(.scroll, ["backendNodeId": backend], on: handle.channel, until: deadline) }
         let (element, node, nodes) = try locate(handle, index)
+        _ = try scrolled.get()
         // A new tab or window always brings Chrome to the front, so such a click is never sent.
         var byID = [String: Fields]()
         for node in nodes { if let id = node["nodeId"] as? String, byID[id] == nil { byID[id] = node } }
@@ -478,12 +516,14 @@ final class Session {
                     return ["OPENED h\(try create(address, handle.origin))"]
                 }
             }
-            guard let parent = current["parentId"] as? String else { break }
             // A walk that does not reach the top of the page proves nothing, so it refuses.
-            guard depth < 256, let next = byID[parent] else { throw Outcome.opensTab }
+            guard let parent = current["parentId"] else {
+                guard text(current, "role") == "RootWebArea" else { throw Outcome.opensTab }
+                break
+            }
+            guard depth < 256, let next = (parent as? String).flatMap({ byID[$0] }) else { throw Outcome.opensTab }
             current = next
         }
-        _ = try link.call(.scroll, ["backendNodeId": element.backend], on: handle.channel, until: deadline)
         let quads = try link.call(.quads, ["backendNodeId": element.backend], on: handle.channel, until: deadline)["quads"]
         let metrics = try link.call(.layout, on: handle.channel, until: deadline)
         guard let quad = (quads as? [[Double]])?.first, quad.count == 8, quad.allSatisfy(\.isFinite),
@@ -501,7 +541,7 @@ final class Session {
         let x = Int(centre.0), y = Int(centre.1)
         // It must also belong to the chosen element, not to something drawn over it. Chrome hit-tests in page
         // coordinates (measured on Chrome 159: a window-relative point misses once the page is scrolled).
-        let spot: Fields = ["x": x + Int(left.rounded()), "y": y + Int(down.rounded())]
+        let spot: Fields = ["x": Int((centre.0 + left).rounded()), "y": Int((centre.1 + down).rounded())]
         let within = try describe(element.backend, handle, deep: true)
         guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
               within.inside.contains(top) else { throw Outcome.obscured }
@@ -565,6 +605,7 @@ final class Session {
             guard !mine.isEmpty || forward else { return }
             var note = "FOCUS NOT_ATTRIBUTED"
             if !mine.isEmpty {
+                deadline = max(deadline, desk.now() + 2)
                 for tab in mine { _ = try? link.call(.shut, ["targetId": tab.id], until: deadline) }
                 note = "POPUP_CLOSED"
                 if forward, let before { note = desk.activate(before) ? "FOCUS RESTORED" : "FOCUS NOT_RESTORED" }
@@ -573,9 +614,16 @@ final class Session {
             link.notes.append(note)
             throw Outcome.focusTaken
         }
-        try prepare()
-        // Preparing can run page script too, so the proof and the window check are repeated right before the input.
-        try watch(try prove(handle))
+        do { try prepare() } catch {
+            // Preparing ran page script before it failed: a window it opened is still dealt with.
+            deadline = max(deadline, desk.now() + 2)
+            if (error as? Outcome) != .identity, let current = try? tabs() { try watch(current) }
+            throw error
+        }
+        // The window check and the proof are repeated as the last exchange before the input.
+        let current = try tabs()
+        try watch(current)
+        try check(handle, current)
         try input()
         for _ in 0..<8 {
             desk.pause(0.05)
