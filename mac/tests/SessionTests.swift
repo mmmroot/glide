@@ -28,6 +28,13 @@ final class Browser: Wire {
     var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0, "zoom": 1]
     var deadlines = [TimeInterval]()
     var shot: Any? = png().base64EncodedString()
+    // Frames Chrome runs apart from the page, as it lists them; the document of the one named F1, on its own channel;
+    // and what the page knows of it: the element that holds it and its content box.
+    var frames = [Fields]()
+    var inner: Browser?
+    var owner: Any? = 40
+    var box: Any? = [100, 50, 400, 50, 400, 250, 100, 250]
+    var hitAt: ((Int, Int) -> Int?)?
 
     private func push(_ object: Fields) {
         queue.append(String(data: try! JSONSerialization.data(withJSONObject: object), encoding: .utf8)!)
@@ -43,11 +50,13 @@ final class Browser: Wire {
         let method = frame["method"] as! String, params = frame["params"] as! Fields, id = frame["id"] as! Int
         sent.append((method, params, frame["sessionId"] as? String, id))
         hooks[method]?(self, params)
+        let page = frame["sessionId"] as? String == "s-F1" ? inner! : self
+        if page !== self { page.hooks[method]?(self, params) }
         for event in events[method] ?? [] { push(event) }
         events[method] = nil
         if silent.contains(method) { return }
         if garbage.contains(method) { queue.append("not json"); return }
-        if fail.contains(method) { push(["id": id, "error": ["message": "secret https://private.example/token"]]); return }
+        if fail.contains(method) || page.fail.contains(method) { push(["id": id, "error": ["message": "secret https://private.example/token"]]); return }
         var result: Fields = [:]
         switch method {
         case "Target.getTargets":
@@ -56,7 +65,7 @@ final class Browser: Wire {
                 var info: Fields = ["targetId": id, "type": "page", "url": page.url, "title": "private title"]
                 if let opener = page.opener { info["openerId"] = opener }
                 return info
-            } + [["targetId": "W1", "type": "service_worker", "url": "https://example.com/app"]]
+            } + frames + [["targetId": "W1", "type": "service_worker", "url": "https://example.com/app"]]
         case "Target.attachToTarget": result["sessionId"] = "s-" + (params["targetId"] as! String)
         case "Target.createTarget":
             created += 1
@@ -67,22 +76,25 @@ final class Browser: Wire {
             if let success { result["success"] = success }
             if success as? Bool == true { pages[params["targetId"] as! String] = nil }
         case "Page.getLayoutMetrics":
-            result["cssLayoutViewport"] = ["pageX": across, "pageY": scroll, "clientWidth": size.width, "clientHeight": size.height]
-            result["cssVisualViewport"] = view
-        case "Accessibility.getFullAXTree": result["nodes"] = nodes
+            result["cssLayoutViewport"] = ["pageX": page.across, "pageY": page.scroll, "clientWidth": page.size.width,
+                                           "clientHeight": page.size.height]
+            result["cssVisualViewport"] = page.view
+        case "DOM.getFrameOwner": if let owner { result["backendNodeId"] = owner }
+        case "DOM.getBoxModel": if let box { result["model"] = ["content": box] }
+        case "Accessibility.getFullAXTree": result["nodes"] = page.nodes
         case "Page.captureScreenshot": if let shot { result["data"] = shot }
         case "DOM.describeNode":
-            guard let node = dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
+            guard let node = page.dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
             result["node"] = node
-        case "DOM.getContentQuads": result["quads"] = quads
+        case "DOM.getContentQuads": result["quads"] = page.quads
         case "DOM.getNodeForLocation":
-            guard let hit else { push(["id": id, "error": ["message": "x"]]); return }
+            guard let hit = page.hitAt?(params["x"] as! Int, params["y"] as! Int) ?? page.hit else { push(["id": id, "error": ["message": "x"]]); return }
             result["backendNodeId"] = hit
-            if let frameID { result["frameId"] = frameID }
+            if let frameID = page.frameID { result["frameId"] = frameID }
         case "DOM.focus":
-            if focusLands, let backend = params["backendNodeId"] as? Int,
-               let index = nodes.firstIndex(where: { $0["backendDOMNodeId"] as? Int == backend }) {
-                nodes[index]["properties"] = (nodes[index]["properties"] as? [Fields] ?? [])
+            if page.focusLands, let backend = params["backendNodeId"] as? Int,
+               let index = page.nodes.firstIndex(where: { $0["backendDOMNodeId"] as? Int == backend }) {
+                page.nodes[index]["properties"] = (page.nodes[index]["properties"] as? [Fields] ?? [])
                     + [["name": "focused", "value": ["type": "boolean", "value": true]]]
             }
         default: break
@@ -197,7 +209,8 @@ func pictured() -> (Browser, Seat, Session) {
 func sessionChecks() throws {
     // The protocol surface is a closed list.
     expect(Method.allCases.map(\.rawValue).sorted() == [
-        "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "DOM.getContentQuads", "DOM.getNodeForLocation",
+        "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "DOM.getBoxModel", "DOM.getContentQuads",
+        "DOM.getFrameOwner", "DOM.getNodeForLocation",
         "DOM.scrollIntoViewIfNeeded", "Emulation.setFocusEmulationEnabled", "Input.dispatchKeyEvent",
         "Input.dispatchMouseEvent", "Input.insertText", "Page.captureScreenshot", "Page.enable", "Page.getLayoutMetrics", "Page.handleJavaScriptDialog",
         "Page.setInterceptFileChooserDialog", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
@@ -1015,20 +1028,22 @@ func sessionChecks() throws {
         browser.silent = []
         var printed = [String]()
         for method in Method.allCases.map(\.rawValue) where method != "Target.detachFromTarget" {
-            let (browser, _, session) = pictured()
+            let (browser, _, _, session) = framed()
             browser.fail = [method]
-            for command in ["observe h1", "click h1 1", "point h1 10 10", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n", "close h1"] {
+            for command in ["observe h1", "observe h2", "click h2 1", "point h2 110 60", "type h2 2 x", "key h2 Tab", "click h1 1", "point h1 10 10",
+                            "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n", "close h2", "frame h1 https://play.example/", "close h1"] {
                 printed += session.run(command)
             }
         }
         expect(!printed.joined().contains("secret") && !printed.joined().contains("private"))
-        expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|PICTURE 800 600 /pictures/[0-9]+\.png|\[[0-9]+\] .*|heading .*|text .*)\z"#,
+        expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|PICTURE 800 600 /pictures/[0-9]+\.png|\[[0-9]+\] .*|heading .*|text .*|frame "https://play\.example/")\z"#,
                                              options: .regularExpression) != nil })
     }
 
     watchChecks()
     pictureChecks()
     pointChecks()
+    frameChecks()
 }
 
 func popup(_ browser: Browser, _ id: String = "P1", opener: String? = "T1") {
@@ -1833,6 +1848,454 @@ func pointChecks() {
         seat.front = 45
         session.tick()
         expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.over && session.verdict)
+    }
+}
+
+// A tab whose page holds a frame of another site at 100,50, 300 by 200, taken as h2, listed, and with a picture of
+// the tab. The next command is the sixth. The frame's nodes have the same numbers as the page's, as in Chrome.
+func framed() -> (Browser, Browser, Seat, Session) {
+    let (browser, seat, session) = plain()
+    let inner = Browser()
+    inner.nodes = [ax("1", "RootWebArea", "Game", backend: 1, parent: nil, children: ["2", "3", "4", "5"]),
+                   ax("2", "button", "Go", backend: 7, children: ["20"]), ax("20", "StaticText", "Go", backend: 70, parent: "2"),
+                   ax("3", "textbox", "Name", backend: 8), ax("4", "link", "Out", backend: 9, props: ["url": "https://play.example/out"]),
+                   ax("5", "Canvas", "Board", backend: 5)]
+    inner.dom = [1: element("#document", 1), 5: element("CANVAS", 5), 7: element("BUTTON", 7, [], children: [element("#text", 70)]),
+                 8: element("INPUT", 8), 9: element("A", 9, ["target", "_blank"]), 70: element("#text", 70)]
+    inner.frameID = "F1"
+    inner.size = (300, 200)
+    browser.inner = inner
+    browser.frames = [["targetId": "F1", "type": "iframe", "url": "https://play.example/game?token=private", "parentFrameId": "T1", "title": "private"]]
+    browser.dom[40] = element("IFRAME", 40)
+    browser.nodes.append(ax("40", "Iframe", backend: 40))
+    browser.hitAt = { x, y in (100..<400).contains(x) && (50..<250).contains(y) ? 40 : 70 }
+    expect(session.run("frame h1 https://play.example/") == ["FRAMED h2", "DONE 3 OK"])
+    expect(session.run("observe h2") == ["[1] button \"Go\"", "[2] textbox \"Name\"", "[3] link \"Out\"", "DONE 4 OK"])
+    expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/1.png", "DONE 5 OK"])
+    return (browser, inner, seat, session)
+}
+
+func frameChecks() {
+    func mouse(_ browser: Browser) -> [(String?, Fields)] {
+        browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }.map { ($0.session, $0.params) }
+    }
+    func pressed(_ browser: Browser) -> [Double?] { [mouse(browser).last?.1["x"] as? Double, mouse(browser).last?.1["y"] as? Double] }
+    func steps(_ browser: Browser, from start: Int) -> [String] {
+        browser.sent.dropFirst(start).map { ($0.session.map { $0 + " " } ?? "") + $0.method }
+    }
+    func frame(_ id: String, _ url: String, in parent: Any? = "T1", type: String = "iframe") -> Fields {
+        var info: Fields = ["targetId": id, "type": type, "url": url]
+        if let parent { info["parentFrameId"] = parent }
+        return info
+    }
+    let every = ["observe h2", "click h2 1", "type h2 2 x", "key h2 Tab", "point h2 110 60"]
+
+    // A site's printed name.
+    expect(Origin("HTTPS://A.example:443/x?y#z")?.address == "https://a.example/" && Origin("https://a.example:8443/")?.address == "https://a.example:8443/")
+    expect(Origin("http://127.0.0.1:8000/x")?.address == "http://127.0.0.1:8000/")
+
+    // `observe` names the frames directly in the page by their site, before the page itself, and nothing else of them.
+    do {
+        let (browser, _, session) = plain()
+        browser.frames = [frame("F2", "https://z.example/secret?private=1"), frame("F1", "https://play.example/private"), frame("F3", "https://z.example/"),
+                          frame("F4", "https://nested.example/", in: "F1"), frame("F5", "https://loose.example/", in: nil),
+                          frame("F6", "https://odd.example/", in: "T1", type: "other"), frame("F7", "about:blank"), frame("F8", "data:text/html,private")]
+        expect(session.run("observe h1").prefix(4) == ["frame \"https://play.example/\"", "frame \"https://z.example/\"", "frame \"https://z.example/\"",
+                                                       "[1] button \"Add one\""])
+        browser.frames = (1...30).map { frame("F\($0)", "https://a\($0).example/") }
+        expect(session.run("observe h1").filter { $0.hasPrefix("frame ") }.count == 20)
+        // Frames are no tabs: they are not held by address, and new ones are no windows.
+        browser.frames = [frame("F1", "https://play.example/game")]
+        expect(session.run("hold https://play.example/game") == ["DONE 5 NOT_FOUND"])
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 6 OK"])
+        browser.frames.append(["targetId": "F99", "type": "iframe", "url": "https://new.example/", "parentFrameId": "T1", "openerId": "T1"])
+        expect(session.run("observe h1").last == "DONE 7 OK" && closedTabs(browser) == [])
+    }
+
+    // Taking one: the exchanges, and what is refused.
+    do {
+        let (browser, _, session) = plain()
+        browser.inner = Browser()
+        browser.frames = [frame("F1", "https://play.example/game"), frame("F2", "https://twice.example/a"), frame("F3", "https://twice.example/b"),
+                          frame("F4", "https://nested.example/", in: "F1"), frame("F5", "https://other.example/", in: "T2"),
+                          frame("F6", "https://play.example:8443/")]
+        let start = browser.sent.count
+        for bad in ["frame h1", "frame h1 https://play.example/game", "frame h1 https://play.example", "frame h1 https://play.example/a/", "frame h1 http://play.example/",
+                    "frame h1 https://play.example:8443/", "frame h1 https://play.example/ x", "frame h2 https://play.example/", "frame 1 https://play.example/"] {
+            expect(session.run(bad).last?.hasSuffix(" INVALID_REQUEST") == true)
+        }
+        expect(browser.sent.count == start)
+        for (site, reply) in [("nested", "NOT_FOUND"), ("other", "NOT_FOUND"), ("none", "NOT_FOUND"), ("twice", "AMBIGUOUS")] {
+            expect(session.run("frame h1 https://\(site).example/").last?.hasSuffix(" \(reply)") == true)
+        }
+        expect(browser.count("Target.attachToTarget") == 1)
+        let took = browser.sent.count
+        expect(session.run("frame h1 https://play.example/").first == "FRAMED h2")
+        expect(steps(browser, from: took) == ["Target.getTargets", "Target.attachToTarget", "s-F1 Emulation.setFocusEmulationEnabled", "s-F1 Page.enable",
+                                              "s-F1 Page.setInterceptFileChooserDialog"])
+        expect(browser.last("Target.attachToTarget")?["targetId"] as? String == "F1")
+        expect(session.run("frame h1 https://play.example/").last?.hasSuffix(" INVALID_REQUEST") == true)
+        // A frame has no frames and no picture of its own.
+        browser.frames.append(frame("F7", "https://deep.example/", in: "F1"))
+        let after = browser.sent.count
+        expect(session.run("frame h2 https://deep.example/").last?.hasSuffix(" INVALID_REQUEST") == true)
+        expect(session.run("picture h2").last?.hasSuffix(" INVALID_REQUEST") == true && browser.sent.count == after)
+        expect(session.run("observe h2").count == 1)
+        // The tab must be there, on its site.
+        browser.pages["T1"]?.url = "https://left.example/"
+        expect(session.run("frame h1 https://nested.example/").last?.hasSuffix(" LEFT_SITE") == true)
+    }
+    // Eight handles, frames included.
+    do {
+        let (browser, _, _, session) = framed()
+        for _ in 3...8 { expect(session.run("open https://example.com/n").first?.hasPrefix("OPENED") == true) }
+        browser.frames.append(frame("F2", "https://two.example/"))
+        expect(session.run("frame h1 https://two.example/") == ["DONE 12 INVALID_REQUEST"])
+        expect(session.run("close h2") == ["RELEASED", "DONE 13 OK"] && session.run("frame h1 https://two.example/") == ["FRAMED h9", "DONE 14 OK"])
+    }
+    // A frame that cannot be set up is let go of, and none of it is kept.
+    for method in ["Target.attachToTarget", "Emulation.setFocusEmulationEnabled", "Page.enable", "Page.setInterceptFileChooserDialog"] {
+        let (browser, _, session) = plain()
+        browser.inner = Browser()
+        browser.frames = [frame("F1", "https://play.example/")]
+        browser.fail = [method]
+        expect(session.run("frame h1 https://play.example/") == ["DONE 3 INCOMPLETE"])
+        expect(browser.count("Target.detachFromTarget") == (method == "Target.attachToTarget" ? 0 : 1) && closedTabs(browser) == [])
+        browser.fail = []
+        expect(session.run("observe h2") == ["DONE 4 INVALID_REQUEST"] && session.run("frame h1 https://play.example/") == ["FRAMED h2", "DONE 5 OK"])
+    }
+
+    // Nothing reaches a frame unless it still sits in its tab and both are on the site the operator named.
+    for (change, outcome) in [("tab gone", "TAB_GONE"), ("tab left", "LEFT_SITE"), ("frame gone", "TAB_GONE"), ("frame left", "LEFT_SITE"),
+                              ("moved", "TAB_GONE"), ("loose", "TAB_GONE"), ("a page", "TAB_GONE")] {
+        func apply(_ browser: Browser) {
+            switch change {
+            case "tab gone": browser.pages["T1"] = nil
+            case "tab left": browser.pages["T1"]?.url = "https://left.example/"
+            case "frame gone": browser.frames = []
+            case "frame left": browser.frames = [frame("F1", "https://left.example/")]
+            case "moved": browser.frames = [frame("F1", "https://play.example/", in: "T2")]
+            case "loose": browser.frames = [frame("F1", "https://play.example/", in: nil)]
+            default: browser.frames = [frame("F1", "https://play.example/", type: "page")]
+            }
+        }
+        for command in every {
+            let (browser, _, _, session) = framed()
+            apply(browser)
+            let start = browser.sent.count
+            expect(session.run(command) == ["DONE 6 \(outcome)"] && steps(browser, from: start) == ["Target.getTargets"] && !session.over)
+        }
+        // Again right before the input, after everything that was looked at.
+        for (command, method) in [("click h2 1", "DOM.getFrameOwner"), ("point h2 110 60", "DOM.getFrameOwner"), ("type h2 2 x", "DOM.describeNode")] {
+            let (browser, _, _, session) = framed()
+            browser.hooks[method] = { browser, _ in apply(browser) }
+            expect(session.run(command) == ["DONE 6 \(outcome)"] && browser.count("Input.") == 0)
+        }
+    }
+
+    // Every command talks to the frame on its own channel; only where it sits is asked of the page.
+    do {
+        let (browser, inner, _, session) = framed()
+        var start = browser.sent.count
+        expect(session.run("observe h2").count == 4)
+        expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 Accessibility.getFullAXTree"])
+        start = browser.sent.count
+        expect(session.run("click h2 1") == ["CLICKED", "DONE 7 OK"])
+        let place = ["s-T1 DOM.getFrameOwner", "s-T1 DOM.getBoxModel"]
+        let strike = ["Target.getTargets"] + Array(repeating: "s-F1 Input.dispatchMouseEvent", count: 3) + ["Target.getTargets"]
+        expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets", "s-F1 Accessibility.getFullAXTree",
+                                               "s-F1 DOM.describeNode", "s-F1 DOM.describeNode", "s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics",
+                                               "s-F1 DOM.describeNode", "s-F1 DOM.getNodeForLocation"] + place
+                                              + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"] + strike)
+        expect(pressed(browser) == [30, 20] && browser.last("DOM.getNodeForLocation")?["x"] as? Int == 130 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 70)
+        expect(browser.last("DOM.getFrameOwner")?["frameId"] as? String == "F1" && browser.last("DOM.getBoxModel")?["backendNodeId"] as? Int == 40)
+        inner.hit = 5
+        start = browser.sent.count
+        expect(session.run("point h2 110 65") == ["CLICKED", "DONE 8 OK"])
+        // (The first exchange is the window check still owed for the click before.)
+        expect(steps(browser, from: start) == ["Target.getTargets", "Target.getTargets", "s-T1 Page.getLayoutMetrics", "s-T1 Accessibility.getFullAXTree",
+                                               "s-F1 Page.getLayoutMetrics", "s-F1 Accessibility.getFullAXTree"] + place
+                                              + ["s-F1 DOM.getNodeForLocation", "s-F1 DOM.describeNode", "s-F1 DOM.describeNode"] + place
+                                              + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"] + strike)
+        expect(pressed(browser) == [10, 15])
+        expect(session.run("type h2 2 hello") == ["TYPED", "DONE 9 OK"] && session.run("key h2 ArrowLeft") == ["PRESSED", "DONE 10 OK"])
+        expect(browser.sent.filter { $0.method.hasPrefix("Input.") || $0.method == "DOM.focus" }.allSatisfy { $0.session == "s-F1" })
+        // The tab under the frame is a place of its own.
+        browser.hooks = [:]
+        expect(session.run("point h1 10 10") == ["CLICKED", "DONE 11 OK"] && mouse(browser).last?.0 == "s-T1")
+    }
+    // Under the tab's name nothing in the frame is clicked, taken or not.
+    do {
+        let (browser, _, _, session) = framed()
+        expect(session.run("point h1 110 60") == ["DONE 6 IN_FRAME"] && browser.count("Input.") == 0)
+    }
+
+    // Where a click lands, with the page, the frame or both scrolled, also by parts of a pixel, and on another display.
+    for (corner, tab, frame, scale, given, spot, inFrame, onPage) in [
+        ((100.0, 50.0), (0.0, 0.0), (0.0, 0.0), 1, (100, 50), (0.0, 0.0), (0, 0), [(100, 50)]),
+        ((100, 50), (0, 0), (0, 0), 1, (399, 249), (299, 199), (299, 199), [(399, 249)]),
+        ((100, 50), (0, 700), (0, 0), 1, (120, 80), (20, 30), (20, 30), [(120, 780)]),
+        ((100, 50), (0, 0), (5, 900), 1, (120, 80), (20, 30), (25, 930), [(120, 80)]),
+        ((100, 50), (3, 700), (5, 900), 2, (241, 161), (20, 30), (25, 930), [(123, 780)]),
+        ((-40, -20), (40, 20), (0, 0), 1, (0, 0), (40, 20), (40, 20), [(40, 20)]),
+        ((100.5, 50), (0, 0), (0, 0), 1, (120, 80), (20, 30), (20, 30), [(120, 80), (121, 80)]),
+        ((100, 50.25), (0, 0), (0, 0.5), 1, (120, 80), (20, 30.5), (20, 31), [(120, 80), (120, 81)])] as
+        [((Double, Double), (Double, Double), (Double, Double), Int, (Int, Int), (Double, Double), (Int, Int), [(Int, Int)])] {
+        let (browser, inner, _, session) = framed()
+        browser.box = [corner.0, corner.1, corner.0 + 300, corner.1, corner.0 + 300, corner.1 + 200, corner.0, corner.1 + 200]
+        (browser.across, browser.scroll, inner.across, inner.scroll) = (tab.0, tab.1, frame.0, frame.1)
+        browser.shot = png(800 * scale, 600 * scale).base64EncodedString()
+        browser.hitAt = { _, _ in 40 }
+        expect(session.run("picture h1").last == "DONE 6 OK")
+        let start = browser.sent.count
+        expect(session.run("point h2 \(given.0) \(given.1)") == ["CLICKED", "DONE 7 OK"])
+        expect(near(pressed(browser)[0], spot.0) && near(pressed(browser)[1], spot.1))
+        let hits = browser.sent.dropFirst(start).filter { $0.method == "DOM.getNodeForLocation" }
+        expect(hits.first?.session == "s-F1" && hits.first?.params["x"] as? Int == inFrame.0 && hits.first?.params["y"] as? Int == inFrame.1)
+        let asked = Set(hits.dropFirst().map { "\($0.params["x"]!) \($0.params["y"]!)" })
+        expect(hits.dropFirst().allSatisfy { $0.session == "s-T1" } && asked == Set(onPage.map { "\($0.0) \($0.1)" }) && hits.count == onPage.count + 1)
+    }
+    // A pixel of the picture beside the frame is not in it, on any side, also where the frame's own border is drawn.
+    for spot in ["99 60", "400 60", "110 49", "110 250"] {
+        let (browser, _, _, session) = framed()
+        browser.hitAt = { _, _ in 40 }
+        expect(session.run("point h2 \(spot)") == ["DONE 6 OBSCURED"] && browser.count("Input.") == 0)
+    }
+
+    // The page must show the frame there, itself, upright, at its own size and inside the window.
+    let upright = [100.0, 50, 400, 50, 400, 250, 100, 250]
+    for (change, box) in [("cover", upright), ("nothing", upright), ("other document", upright), ("no document", upright), ("no owner", upright), ("odd owner", upright), ("no box", upright),
+                          ("short", Array(upright.dropLast())), ("zoomed tab", upright), ("zoomed frame", upright), ("unknown zoom", upright), ("pinched tab", upright),
+                          ("wider", [100, 50, 401, 50, 401, 250, 100, 250]), ("narrower", [100, 50, 399, 50, 399, 250, 100, 250]),
+                          ("taller", [100, 50, 400, 50, 400, 251, 100, 251]), ("lower", [100, 50, 400, 50, 400, 249, 100, 249]),
+                          ("scaled", [100, 50, 250, 50, 250, 150, 100, 150]), ("mirrored", [400, 50, 100, 50, 100, 250, 400, 250]),
+                          ("turned over", [400, 250, 100, 250, 100, 50, 400, 50]), ("leaning left", [100.5, 50, 400, 50, 400, 250, 100, 250]),
+                          ("leaning right", [100, 50, 400, 50, 400.5, 250, 100, 250]), ("leaning top", [100, 50, 400, 50.5, 400, 250, 100, 250]),
+                          ("leaning bottom", [100, 50, 400, 50, 400, 250, 100, 250.5]), ("left of the window", [-31, 50, 269, 50, 269, 250, -31, 250]),
+                          ("above the window", [100, -21, 400, -21, 400, 179, 100, 179]), ("right of it", [770, 50, 1070, 50, 1070, 250, 770, 250]),
+                          ("below it", [100, 580, 400, 580, 400, 780, 100, 780])] {
+        // (A place that a click in the frame looks up at 30,20, and a point at 110,60 at 10,10.)
+        for command in ["click h2 1", "point h2 110 60"] {
+            let beside = ["left of the window", "above the window", "right of it", "below it"].contains(change)
+            if beside, command != "click h2 1" { continue }
+            let (browser, inner, _, session) = framed()
+            browser.hitAt = { _, _ in change == "cover" ? 70 : 40 }
+            browser.box = change == "no box" ? nil : box
+            switch change {
+            case "nothing": (browser.hit, browser.hitAt) = (nil, nil)
+            case "other document": browser.frameID = "F1"
+            case "no document": browser.frameID = nil
+            case "no owner": browser.owner = nil
+            case "odd owner": browser.owner = "40"
+            case "zoomed tab": browser.view["zoom"] = 1.1
+            case "zoomed frame": inner.view["zoom"] = 1.1
+            case "unknown zoom": inner.view["zoom"] = nil
+            case "pinched tab": browser.view["scale"] = 2
+            default: break
+            }
+            let reply = session.run(command)
+            // (A point sees a zoomed page as another view than the picture's.)
+            expect(reply == [command != "click h2 1" && change == "zoomed tab" ? "DONE 6 STALE" : "DONE 6 OBSCURED"])
+            expect(browser.count("Input.") == 0 && !session.over)
+        }
+    }
+    // Less than a pixel of difference is how Chrome rounds the frame's own size.
+    do {
+        let (browser, _, _, session) = framed()
+        browser.box = [100, 50, 400.9, 50, 400.9, 249.1, 100, 249.1]
+        expect(session.run("click h2 1") == ["CLICKED", "DONE 6 OK"])
+    }
+    // A cover that reaches only one of the pixels around the place is a cover.
+    for side in 0..<4 {
+        let (browser, _, _, session) = framed()
+        browser.box = [100.5, 50.5, 400.5, 50.5, 400.5, 250.5, 100.5, 250.5]
+        browser.hitAt = { x, y in (x - 130) + 2 * (y - 70) == side ? 70 : 40 }
+        expect(session.run("click h2 1") == ["DONE 6 OBSCURED"] && browser.count("Input.") == 0)
+    }
+
+    // Inside the frame the rules of a page hold.
+    do {
+        let (browser, inner, _, session) = framed()
+        inner.hit = 5
+        expect(session.run("click h2 1") == ["DONE 6 OBSCURED"])
+        // Not even a link to the frame's own site is opened as a tab: its page may have forbidden it to open any.
+        expect(session.run("click h2 3") == ["DONE 7 OPENS_TAB"] && browser.count("Target.createTarget") == 0)
+        inner.hit = 9
+        expect(session.run("point h2 110 60") == ["DONE 8 OPENS_TAB"])
+        (inner.hit, inner.frameID) = (5, "F2")
+        expect(session.run("point h2 110 60") == ["DONE 9 IN_FRAME"])
+        (inner.frameID, inner.dom[5]) = ("F1", element("IFRAME", 5))
+        expect(session.run("point h2 110 60") == ["DONE 10 IN_FRAME"])
+        inner.dom[8] = element("INPUT", 8, ["type", "password"])
+        expect(session.run("type h2 2 x") == ["DONE 11 PROTECTED_FIELD"] && browser.count("Input.") == 0)
+    }
+
+    // A point needs the tab's latest picture to show this frame, where and as it is now.
+    for change in ["frame scrolled", "tab scrolled", "frame's document", "tab's document", "frame resized", "frame moved", "taken after", "newer picture"] {
+        let (browser, inner, _, session) = framed()
+        var number = 6
+        switch change {
+        case "frame scrolled": inner.scroll = 1
+        case "tab scrolled": browser.scroll = 1
+        case "frame's document": (inner.nodes[0]["backendDOMNodeId"], inner.dom[2]) = (2, element("#document", 2))
+        case "tab's document": browser.nodes[0]["backendDOMNodeId"] = 2
+        case "frame resized": (inner.size.width, browser.box) = (290, [100, 50, 390, 50, 390, 250, 100, 250])
+        case "frame moved": browser.box = [100, 51, 400, 51, 400, 251, 100, 251]
+        case "taken after":
+            expect(session.run("close h2").first == "RELEASED" && session.run("frame h1 https://play.example/").first == "FRAMED h3")
+            number = 8
+        default:
+            // The frame's own record of the older picture does not count for the new one.
+            inner.hooks["Page.getLayoutMetrics"] = { browser, _ in browser.inner!.scroll += 1 }
+            expect(session.run("picture h1").last == "DONE 6 OK")
+            inner.hooks = [:]
+            number = 7
+        }
+        expect(session.run("point \(change == "taken after" ? "h3" : "h2") 110 60") == ["DONE \(number) STALE"] && browser.count("Input.") == 0)
+        // The next picture serves again.
+        expect(session.run("picture h1").last?.hasSuffix(" OK") == true)
+        expect(session.run("point \(change == "taken after" ? "h3" : "h2") 110 60").first == "CLICKED")
+    }
+    // A frame that scrolls, moves or loads another document while the picture is taken is only to look at; the page is not.
+    for change in ["scrolls", "moves", "reloads", "cannot be placed", "cannot be measured"] {
+        let (browser, inner, _, session) = framed()
+        browser.hooks["Page.captureScreenshot"] = { browser, _ in
+            switch change {
+            case "scrolls": inner.scroll = 5
+            case "moves": browser.box = [101, 50, 401, 50, 401, 250, 101, 250]
+            case "reloads": inner.nodes[0]["backendDOMNodeId"] = 2
+            case "cannot be placed": browser.fail = ["DOM.getBoxModel"]
+            default: inner.fail = ["Page.getLayoutMetrics"]
+            }
+        }
+        expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/2.png", "DONE 6 OK"])
+        browser.fail = []
+        inner.fail = []
+        expect(session.run("point h2 110 60") == ["DONE 7 STALE"] && session.run("point h1 10 10") == ["CLICKED", "DONE 8 OK"])
+    }
+
+    // A picture shows the taken frames too, so what they hide counts, before and after the capture.
+    for late in [false, true] {
+        let (browser, inner, seat, session) = framed()
+        func fill() {
+            inner.nodes[3] = ax("3", "textbox", "Name", backend: 8, value: "hunter2")
+            inner.dom[8] = element("INPUT", 8, ["type", "password"])
+        }
+        if late { browser.hooks["Page.captureScreenshot"] = { _, _ in fill() } } else { fill() }
+        let start = browser.sent.count
+        expect(session.run("picture h1") == ["DONE 6 PROTECTED_FIELD"] && seat.kept.count == 1)
+        expect(browser.names(from: start).contains("Page.captureScreenshot") == late)
+        expect(browser.sent.last?.session == "s-F1")
+    }
+    // One that now shows another site is not read; one that cannot be read refuses the picture; one that is gone is not in it.
+    do {
+        let (browser, inner, seat, session) = framed()
+        browser.frames = [frame("F1", "https://left.example/")]
+        var start = browser.sent.count
+        expect(session.run("picture h1") == ["DONE 6 LEFT_SITE"] && !steps(browser, from: start).contains { $0.hasPrefix("s-F1") })
+        browser.frames = [frame("F1", "https://play.example/")]
+        inner.fail = ["Accessibility.getFullAXTree"]
+        expect(session.run("picture h1") == ["DONE 7 INCOMPLETE"])
+        inner.nodes[3] = ax("3", "textbox", "Name", backend: 8, value: "x")
+        inner.fail = ["DOM.describeNode"]
+        expect(session.run("picture h1") == ["DONE 8 INCOMPLETE"] && seat.kept.count == 1)
+        browser.frames = []
+        start = browser.sent.count
+        expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/2.png", "DONE 9 OK"] && !steps(browser, from: start).contains { $0.hasPrefix("s-F1") })
+        inner.fail = []
+        browser.frames = [frame("F1", "https://play.example/")]
+        expect(session.run("point h2 110 60") == ["DONE 10 STALE"])
+    }
+    // A tab is not held back by the frames of another.
+    do {
+        let (browser, inner, _, session) = framed()
+        inner.fail = ["Accessibility.getFullAXTree"]
+        browser.order.append("T2")
+        browser.pages["T2"] = ("https://example.com/two", nil)
+        expect(session.run("hold https://example.com/two").first == "HELD h3" && session.run("picture h3").last == "DONE 7 OK")
+        // Nor is a frame's picture kept past the eight that are stored.
+        inner.fail = []
+        for _ in 1...7 { expect(session.run("picture h3").last?.hasSuffix(" OK") == true) }
+        expect(session.run("point h2 110 60") == ["DONE 15 STALE"])
+    }
+    // A closed connection is reported as that, and nothing is stored.
+    for method in ["DOM.getFrameOwner", "DOM.getBoxModel"] {
+        for command in ["picture h1", "click h2 1", "point h2 110 60"] {
+            let (browser, _, seat, session) = framed()
+            browser.hooks[method] = { browser, _ in browser.closed = true }
+            expect(session.run(command) == ["DONE 6 CHROME_UNAVAILABLE"] && session.over && seat.kept.count == 1 && browser.count("Input.") == 0)
+            let (late, _, second, other) = framed()
+            late.hooks[method] = { browser, _ in if browser.count(method) == 4 { browser.closed = true } }
+            if command == "picture h1" { expect(other.run(command) == ["DONE 6 CHROME_UNAVAILABLE"] && second.kept.count == 1) }
+        }
+    }
+
+    // A window opened from the frame is closed whichever of the two Chrome names as its opener.
+    for (opener, field) in [("F1", "openerId"), ("T1", "openerId"), ("F1", "openerFrameId"), ("T1", "openerFrameId")] {
+        for command in ["click h2 1", "key h2 Enter", "type h2 2 x"] {
+            let (browser, _, seat, session) = framed()
+            expect(session.run(command).last == "DONE 6 OK")
+            seat.clock = 0.2
+            popup(browser, opener: nil)
+            browser.pages["P1"] = nil
+            browser.frames.append(["targetId": "P1", "type": "page", "url": "https://ads.example/", field: opener])
+            seat.front = 45
+            session.tick()
+            expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.over && session.verdict)
+            expect(session.run("observe h2").last == "DONE 7 FOCUS_TAKEN")
+        }
+    }
+
+    // Letting go: a frame before its tab, whether it answers or not, and nothing goes to it afterwards.
+    for fails in [false, true] {
+        let (browser, _, _, session) = framed()
+        if fails { browser.fail = ["Target.detachFromTarget"] }
+        var start = browser.sent.count
+        expect(session.run("close h2") == ["RELEASED", "DONE 6 OK"] && steps(browser, from: start) == ["Target.detachFromTarget"])
+        expect(browser.last("Target.detachFromTarget")?["sessionId"] as? String == "s-F1" && session.run("observe h2") == ["DONE 7 INVALID_REQUEST"])
+        expect(session.run("frame h1 https://play.example/").first == "FRAMED h3")
+        start = browser.sent.count
+        expect(session.run("close h1") == (fails ? ["DONE 9 INCOMPLETE"] : ["RELEASED", "DONE 9 OK"]))
+        expect(browser.sent.dropFirst(start).map { $0.params["sessionId"] as? String } == ["s-F1", "s-T1"])
+        expect(session.run("observe h3") == ["DONE 10 INVALID_REQUEST"])
+        // (The tab itself is kept when Chrome refuses, without its frame.)
+        expect(session.run("observe h1").last == (fails ? "DONE 11 OK" : "DONE 11 INVALID_REQUEST"))
+    }
+    // The frames of one tab only; and a leave-page prompt of a frame that was let go is nobody's to answer.
+    do {
+        let (browser, _, _, session) = framed()
+        expect(session.run("open https://example.com/n").first == "OPENED h3" && session.run("close h3").first == "CLOSED")
+        expect(session.run("observe h2").last == "DONE 8 OK")
+        browser.events["Target.detachFromTarget"] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-F1", "params": ["type": "beforeunload"]]]
+        expect(session.run("close h2") == ["RELEASED", "DONE 9 OK"] && browser.count("Page.handleJavaScriptDialog") == 0)
+    }
+    // (Four frames and four tabs: by chance they would hardly ever end in this order.)
+    for ending in ["quit", "window"] {
+        let (browser, _, seat, session) = framed()
+        for number in 2...4 {
+            browser.frames.append(frame("F\(number)", "https://f\(number).example/"))
+            expect(session.run("frame h1 https://f\(number).example/").last?.hasSuffix(" OK") == true)
+            expect(session.run("open https://example.com/n").last?.hasSuffix(" OK") == true)
+        }
+        browser.fail = ["Target.detachFromTarget"]
+        let start = browser.sent.count
+        if ending == "quit" { expect(session.run("quit") == ["DONE 12 OK"]) } else {
+            expect(session.run("click h2 1") == ["CLICKED", "DONE 12 OK"])
+            popup(browser)
+            seat.clock = 0.2
+            session.tick()
+        }
+        let ends = browser.sent.dropFirst(start).filter { ["Target.detachFromTarget", "Target.closeTarget"].contains($0.method) }
+            .map { ($0.params["sessionId"] ?? $0.params["targetId"]) as! String }.filter { $0 != "P1" }
+        expect(Set(ends.prefix(4)) == ["s-F1", "s-F2", "s-F3", "s-F4"] && Set(ends.suffix(4)) == ["s-T1", "N1", "N2", "N3"])
+        expect(ends.count == 8 && session.over)
+    }
+    // On a lost connection it stops at once.
+    for command in ["close h2", "close h1", "quit"] {
+        let (browser, _, _, session) = framed()
+        browser.closed = true
+        let start = browser.sent.count
+        expect(session.run(command) == ["DONE 6 CHROME_UNAVAILABLE"] && session.over && browser.sent.count == start + 1)
     }
 }
 

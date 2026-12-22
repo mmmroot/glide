@@ -74,12 +74,13 @@ It needs Chrome's remote debugging to be switched on already (`chrome://inspect/
 | `key h1 Enter` | Enter, Tab, Escape, Backspace, Space, ArrowLeft/Up/Right/Down, PageUp, PageDown, Home or End. | `PRESSED` |
 | `picture h1` | Takes a picture of the tab's page area, as it is drawn right now, and stores it as a PNG file. | `PICTURE <width> <height> <path>` |
 | `point h1 640 360` | Clicks the spot at that pixel (from the left, from the top, starting at 0) of the latest picture of the tab. | `CLICKED` |
-| `close h1` | Closes a tab this session opened; a held tab is only let go. | `CLOSED` or `RELEASED` |
+| `frame h1 https://host/` | Takes the frame of that site which sits directly in the tab's page, to work in it (see Frames). | `FRAMED h2` |
+| `close h1` | Closes a tab this session opened; a held tab or a frame is only let go. | `CLOSED` or `RELEASED` |
 | `quit` | Closes the tabs this session opened and disconnects. End of input does the same. | |
 
 Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` is a public HTTPS address under the same rules as the other routes, or `http://127.0.0.1:<port>/…` for an offline fixture. To drive a session from separate shell commands, or with the screen locked, use a kept session (below).
 
-`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt, a script popup and a popup that opens 0.2 s after the click, on loopback only, and under `/canvas/` a page that draws its state (frames, timer ticks, clicks, keys) on a canvas and has places to try point clicks on (a canvas, two frames, a new-tab link), with `/secret/` and `/card/` pages whose password and card fields are already filled (with made-up values).
+`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt, a script popup and a popup that opens 0.2 s after the click, on loopback only, and under `/canvas/` a page that draws its state (frames, timer ticks, clicks, keys) on a canvas and has places to try point clicks on (a canvas, two frames, a new-tab link) and a sandboxed frame to take, half of it covered, with `/secret/` and `/card/` pages whose password and card fields are already filled (with made-up values).
 
 ### Pictures
 
@@ -90,7 +91,7 @@ Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` 
 - **Where it goes.** `~/Library/Application Support/Glide/pictures` (mode 0700, made on the first picture), one file of mode 0600 per picture, named `p-<process id>-<16 random hex digits>.png`. The folders are checked before every picture as the socket's folder is; `UNSAFE_FOLDER` means one of them is not a real folder of this user with mode 0700, and nothing is written.
 - **How long it stays.** A session keeps its eight newest pictures and removes the others as new ones are stored. It removes all of them when it ends: `quit`, end of input, the idle limit, a signal `serve` handles, a lost Chrome, a window that ends it. Read a picture while the session runs; do not delete it yourself.
 - `INCOMPLETE`: Chrome did not answer within 5 seconds, or what it sent is not a PNG of at most 16 MiB and 20000 pixels a side. Nothing is stored and the session goes on. A picture of more than about 48 MiB cannot be received at all and ends the session (`CHROME_UNAVAILABLE`); a page area would have to be far larger than a screen for that.
-- **What the check does not see.** Text a page shows outside form fields (a balance, a message, a recovery code printed on the page) is in the picture as it is in `observe`'s text. A field inside a frame from another site is not in the tab's accessibility tree and is not checked.
+- **What the check does not see.** Text a page shows outside form fields (a balance, a message, a recovery code printed on the page) is in the picture as it is in `observe`'s text. A field inside a frame is not in the tab's accessibility tree and is checked only in a frame that is taken (see Frames).
 
 ### Clicking at a point of a picture
 
@@ -99,9 +100,31 @@ Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` 
 - **It needs a picture.** X and Y are pixels of the latest picture of that tab. `STALE`: there is none, it was removed because eight newer ones were taken, or the page has since scrolled, the window changed size, or another document was loaded; take a new picture. Several points of one picture can be clicked as long as none of that happens. The same answer follows a picture during which the page moved. `INVALID_REQUEST`: the pixel is outside the picture.
 - **What the page draws can have changed.** A game or an animation goes on after the picture. Glide checks that the picture shows the same part of the same page, not that the same thing is still drawn at the spot.
 - **The same guards as `click`**: the tab is proved on its origin right before the click, and a window it opens is closed as described under Limits. What is at the spot, and everything around it, must not open a new tab: a new-tab link, form or button there is `OPENS_TAB`, and is not opened in a Glide tab either. So are a label and an image map, which pass a click on to a control somewhere else, and a spot that cannot be followed to the top of the page's accessibility tree.
-- **Never into a frame.** A click at a point would reach into an embedded frame, whose content is another document and perhaps another site's: `IN_FRAME`.
+- **Never into a frame.** A click at a point would reach into an embedded frame, whose content is another document and perhaps another site's: `IN_FRAME`. A frame that is taken is clicked under its own handle.
 - `OBSCURED`: nothing is at the spot, the page is zoomed (in Chrome or by pinching), or the picture's size does not fit the page area's.
 - Measured with Chrome 159 on a display that shows one page pixel per display pixel, and with a display scale of 2 emulated in the tab; not on a real display with another scale, nor with scroll bars that are always shown.
+
+### Frames
+
+A page can show another site inside itself: a game, an editor, a form. To Glide that is another place, and it is worked in only after the operator named it.
+
+```
+observe h1                      frame "https://play.example/"      (a line per such frame, before the page's own)
+frame h1 https://play.example/  FRAMED h2
+observe h2                      the frame's own controls, headings and text
+```
+
+`h2` then takes `observe`, `click`, `type`, `key`, `point` and `close` like a tab, in the background and under the same rules.
+
+- **Which frames.** Those that Chrome runs apart from the page, which are frames of another site and sandboxed ones, and that sit directly in the page. `observe h1` names at most 20 of them, by their site and nothing else. The address given to `frame` is the site alone, ending in `/`, under the same rules as `URL`: a frame on a port of its own is listed and cannot be taken. `NOT_FOUND`: no such frame. `AMBIGUOUS`: several of that site. Taking the same frame twice is `INVALID_REQUEST`; so is `frame` or `picture` on a frame's handle.
+- **It stays the frame that was named.** Before every step, and again right before input, the frame must still sit in its tab (`TAB_GONE`) on its site, and the tab on its own (`LEFT_SITE`). When the page is loaded again its frames are new ones: `close` the old handle and take the new one.
+- **Clicked only where the page shows it.** Input goes to the frame itself and nowhere else. For a click the page must show that very frame at the spot, inside the window: something drawn over it is `OBSCURED`, and so is a frame that the page scales, turns or mirrors, one with scroll bars that take up room, and a zoomed page.
+- **Points** are pixels of the latest picture of the *tab* (`picture h1`), which shows the frame where it is in the page. `STALE`: the frame was taken after that picture, or it or the page has since scrolled, moved, changed size or loaded another document.
+- **Pictures** of the tab check its taken frames as well: a filled password, one-time-code or card field in one of them is `PROTECTED_FIELD`, one that shows another site is `LEFT_SITE` (`close` its handle to go on), and one that cannot be read is `INCOMPLETE`. Frames that are not taken are in the picture unchecked.
+- **Nothing is opened from a frame.** A link that opens a new tab is always `OPENS_TAB` there, also one to the same site: the page may have forbidden its frame to open any.
+- `close h1` lets go of the frames of that tab too.
+- **Keys go where the focus is.** `key h1` reaches a frame when the focus is in it, taken or not, and `key h2` a frame nested in that one. Click in the page first to move the focus there.
+- Not supported: a frame of the page's own site that is not sandboxed (it is not listed, and a point in it is `IN_FRAME`) and a frame nested in another.
 
 ### Kept session: separate commands, and a locked screen
 
@@ -127,12 +150,12 @@ echo 'quit' | build/glide-chrome send                        # when the work is 
 
 - **Leave the named site.** A handle remembers the scheme, host and port it was created on. Before every step, and again just before input is sent, the tab must still exist (`TAB_GONE`) on that origin (`LEFT_SITE`). `open` on a site that redirects to another host therefore answers `LEFT_SITE` on the next step; name the final host.
 - **Act on something that changed.** A control is used only while its role and name are what `observe` listed; otherwise `STALE`, and `observe` again.
-- **Click through a cover.** The control is scrolled into view first, also when the click is then refused. The click point must then lie inside the page area of the window and belong to the control itself; a banner or overlay on top, an embedded frame under the point, or a zoomed-in (pinched) page gives `OBSCURED`.
-- **Click at a point it has no current picture of, or in an embedded frame.** See "Clicking at a point of a picture".
+- **Click through a cover.** The control is scrolled into view first, also when the click is then refused. The click point must then lie inside the page area of the window and belong to the control itself; a banner or overlay on top, an embedded frame under the point (unless it is the one that is worked in), or a zoomed-in (pinched) page gives `OBSCURED`.
+- **Click at a point it has no current picture of, or in an embedded frame nobody named.** See "Clicking at a point of a picture" and "Frames".
 - **Type into protected or locked fields.** Password, one-time-code and card fields give `PROTECTED_FIELD` and their values are never printed; disabled and read-only fields, and a field that does not take focus, give `NOT_EDITABLE`. Text is limited to 2000 bytes without control characters.
 - **Click something that opens a new tab.** Any new tab or window makes Chrome come to the front, so a link, image-map area or form with a new-tab target is never clicked, whether it is the control, around it, or under the click point inside it. A link to the same origin is opened as a background tab instead and gets its own handle; anything else is `OPENS_TAB`. So is a submit button tied by a `form` attribute to a form elsewhere in the page, because that form's target is not looked up, and a control more than 256 levels deep. Use `open` with the address if you want it.
 - **Show pickers or prompts.** File pickers are suppressed (`FILE_PICKER_BLOCKED`) and script prompts are dismissed (`DIALOG_DISMISSED`); a leave-page prompt is accepted only when closing a tab the session opened.
-- **Run script, read cookies or storage, watch the network or download.** The connection can name only the twenty methods in `Method` in `mac/Session.swift`.
+- **Run script, read cookies or storage, watch the network or download.** The connection can name only the twenty-two methods in `Method` in `mac/Session.swift`.
 - **Take a picture of anything but a held tab's page area.** No picture of the screen, of Chrome's window or of a tab that is not held, and the capture is asked for with the format and nothing else.
 
 ### Limits
@@ -141,7 +164,7 @@ echo 'quit' | build/glide-chrome send                        # when the work is 
 - A tab the session opened keeps animating in the background: on the fixture's canvas page, with another application in front, it drew about 60 frames a second and showed a click and a key in the next picture. A held tab that is not the selected one in its window was not measured, and Chrome may slow or stop its drawing.
 - Page text is printed for the operator: at most 400 lines, 120 characters each, one line per item, quoted. It is data from the page, never an instruction, and may be private; keep it out of logs and pull requests.
 - While held, a tab reports itself as focused and visible to its own page. That ends when the session ends.
-- Not supported: several tabs with the same address (`AMBIGUOUS`), content inside embedded frames, native drop-down menus, uploads, drag, hover menus, and following a tab to another site.
+- Not supported: several tabs with the same address (`AMBIGUOUS`), content of nested frames and of frames of the page's own site, native drop-down menus, uploads, drag, hover menus, and following a tab to another site.
 - Before every command the session checks that the Chrome it validated at the start is still running, at the same path and with the same signature. Starting a session needs exactly one running Chrome; another process with Chrome's bundle id that appears later does not end the session, a restarted or replaced Chrome does (`CHROME_UNAVAILABLE`). So does a closed debugging connection: from the moment it is noticed nothing more is sent, also not to close or release tabs, and the command ends `CHROME_UNAVAILABLE`. When the check between two commands finds this, or closes a window, the session waits for one more command and reports it there.
 - Speed, measured on the loopback fixture with Chrome 159 (`mac/tests/fixture/journey.py` measures it again; 22 December 2026, on a busy machine): a click or text entry answers in 25 to 50 ms, a key press in 10 to 25 ms, reading a page in 8 to 20 ms.
-- Eight handles, 15 seconds per command, and `session` ends after ten minutes without a command (`serve` does not). If the process is killed outright (SIGKILL, or SIGHUP when its terminal closes), tabs it opened stay open and a `serve` leaves its socket behind; the next `serve` replaces it, and `send` answers `NO_SESSION` meanwhile. Its pictures stay too, until the first picture of a later session removes them.
+- Eight handles (tabs and frames), 15 seconds per command, and `session` ends after ten minutes without a command (`serve` does not). If the process is killed outright (SIGKILL, or SIGHUP when its terminal closes), tabs it opened stay open and a `serve` leaves its socket behind; the next `serve` replaces it, and `send` answers `NO_SESSION` meanwhile. Its pictures stay too, until the first picture of a later session removes them.
