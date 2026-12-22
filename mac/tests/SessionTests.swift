@@ -8,7 +8,8 @@ final class Browser: Wire {
     var dom = [Int: Fields]()
     var quads: [[Double]] = [[10, 10, 50, 10, 50, 30, 10, 30]]
     var hit: Int? = 70
-    var frameID: Any? = "T1"
+    // The document that is hit: the one the channel belongs to, unless a test names another.
+    var frameID: Any? = "own"
     var size = (width: 800.0, height: 600.0)
     var focusLands = true
     var fail = Set<String>()
@@ -90,7 +91,7 @@ final class Browser: Wire {
         case "DOM.getNodeForLocation":
             guard let hit = page.hitAt?(params["x"] as! Int, params["y"] as! Int) ?? page.hit else { push(["id": id, "error": ["message": "x"]]); return }
             result["backendNodeId"] = hit
-            if let frameID = page.frameID { result["frameId"] = frameID }
+            if let frameID = page.frameID { result["frameId"] = frameID as? String == "own" ? (frame["sessionId"] as? String ?? "").dropFirst(2).description : frameID }
         case "DOM.focus":
             if page.focusLands, let backend = params["backendNodeId"] as? Int,
                let index = page.nodes.firstIndex(where: { $0["backendDOMNodeId"] as? Int == backend }) {
@@ -2111,6 +2112,17 @@ func frameChecks() {
         browser.box = [100.5, 50.5, 400.5, 50.5, 400.5, 250.5, 100.5, 250.5]
         browser.hitAt = { x, y in (x - 130) + 2 * (y - 70) == side ? 70 : 40 }
         expect(session.run("click h2 1") == ["DONE 6 OBSCURED"] && browser.count("Input.") == 0)
+    }
+
+    // Something of another document over a control is a cover, also when its node has a number of the control's own.
+    for other in ["F2", "", nil] as [Any?] {
+        for command in ["click h2 1", "click h1 1"] {
+            let (browser, inner, _, session) = framed()
+            if command == "click h2 1" { inner.frameID = other } else { browser.frameID = other }
+            let start = browser.sent.count
+            expect(session.run("observe h1").last == "DONE 6 OK" && session.run(command) == ["DONE 7 OBSCURED"])
+            expect(browser.count("Input.") == 0 && browser.names(from: start).contains("DOM.getNodeForLocation"))
+        }
     }
 
     // Inside the frame the rules of a page hold.

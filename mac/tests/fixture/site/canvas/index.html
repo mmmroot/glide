@@ -15,6 +15,7 @@ body { height: 4000px }
 <p id="last"></p>
 <p id="framed"></p>
 <p id="told"></p>
+<p id="rolled"></p>
 <canvas class="spot" id="plain" style="left: 20px"></canvas>
 <iframe class="spot" src="inner.html" style="left: 240px"></iframe>
 <iframe class="spot" id="elsewhere" style="left: 460px"></iframe>
@@ -51,5 +52,7 @@ document.addEventListener('click', event => list('last', 'last ' + event.clientX
 addEventListener('message', event => { if (event.data === 'glide frame clicked') { framed++; list('framed', 'framed ' + framed); } });
 addEventListener('message', event => { if (String(event.data).startsWith('glide board ')) list('told', event.data.slice(6)); });
 addEventListener('resize', size);
-size(); list('pad', 'pad 0'); list('last', 'last none'); list('framed', 'framed 0'); list('told', 'board none');
+const rolled = () => list('rolled', 'rolled ' + Math.round(scrollY));
+addEventListener('scroll', rolled);
+rolled(); size(); list('pad', 'pad 0'); list('last', 'last none'); list('framed', 'framed 0'); list('told', 'board none');
 </script>
