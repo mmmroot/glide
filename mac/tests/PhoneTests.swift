@@ -161,6 +161,10 @@ enum PhoneTests {
         let pay = ref("Pay", one)
         let adds = one.run("find Add").lines.dropLast().map { String($0.dropFirst().prefix(5)) }
         expect(pay.count == 5 && Set(adds).count == 2, "look-alikes have names of their own")
+        fake.listed.append(part(4, "AXButton", "a\u{1}b", 0, 400))
+        fake.listed.append(part(5, "AXButton", "a", 0, 450, id: "b"))
+        expect(Set(one.run("find button").lines.dropLast().map { $0.prefix(7) }).count == 5, "a name that runs into the identifier")
+        fake.listed.removeLast(2)
         fake.listed[0].frame.origin.y = 500
         fake.listed[0].key = "1/77"
         expect(ref("Pay", one) == pay, "a control that moved keeps its name")
@@ -206,48 +210,74 @@ enum PhoneTests {
 
     static func typing() {
         let fake = FakePhone(), one = phone(fake)
-        fake.listed = [part(1, "AXTextField", "Name", 0, 100, value: "old"), part(2, "AXButton", "Pay", 0, 200),
-                       part(3, "AXTextField", "Code", 0, 300, subrole: "AXSecureTextField")]
-        fake.onKey = { usage, _ in if usage == 42 { fake.listed[0].value.removeLast() } }
-        // A touch gives the focus to the field that is there.
-        let focus = { (spot: CGPoint) in
-            for place in fake.listed.indices { fake.listed[place].focused = fake.listed[place].frame.contains(CGPoint(x: spot.x * 400, y: spot.y * 800)) }
+        fake.listed = [part(1, "AXTextField", "Name", 0, 100, value: "old"), part(2, "AXTextField", "Other", 0, 200, value: "SAME"),
+                       part(3, "AXTextField", "Code", 0, 300, subrole: "AXSecureTextField"), part(4, "AXButton", "Pay", 0, 400)]
+        // Keys go to the field with the focus, and a touch gives it.
+        var focus: Int? = nil
+        let onTouch = { (spot: CGPoint) in
+            focus = fake.listed.firstIndex { $0.frame.contains(CGPoint(x: spot.x * 400, y: spot.y * 800)) }
+            for place in fake.listed.indices { fake.listed[place].focused = place == focus }
         }
-        fake.onTouch = focus
+        let onKey = { (usage: UInt64, _: Bool) in
+            guard let focus else { return }
+            let removes = usage == 42, field = fake.listed[focus]
+            if field.subrole == "AXSecureTextField" { fake.listed[focus].held = removes ? 0 : field.held + 1 }
+            else { fake.listed[focus].value = removes ? String(field.value.dropLast()) : field.value + "x" }
+        }
+        fake.onTouch = onTouch
+        fake.onKey = onKey
         let name = ref("Name", one), code = ref("Code", one)
         expect(one.run("type \(name) Zoë  O'Neil").ok && fake.listed[0].value == "Zoë  O'Neil", "text replaces what was there, spaces kept")
+        expect(fake.did == ["set Zoë  O'Neil", "key 27", "key 42"], "set, and edited by a key: \(fake.did)")
         expect(last("type \(ref("Pay", one)) x", one) == "NOT_EDITABLE", "a button is not a field")
         expect(last("type \(name)", one) == "INVALID_REQUEST", "nothing to type")
-        fake.onKey = { _, _ in fake.listed[0].value = "ZOE" }
-        expect(last("type \(name) Zoe", one) == "TEXT_DIFFERS", "a field that made something else of it")
-        fake.did = []
-        fake.listed[2].held = 3
-        fake.onKey = { _, _ in fake.listed[2].held += 1 }
-        let lines = one.run("type \(code) aB1!").lines
-        expect(fake.did == ["set ", "key 4", "key 5 shift", "key 30", "key 30 shift"], "a protected field gets keys: \(fake.did)")
-        expect(!lines.joined().contains("aB1!"), "and is not told")
-        // The focus moves away after the second key: the third is not sent.
-        fake.did = []
-        fake.onKey = { _, _ in
-            fake.listed[2].held += 1
-            if fake.listed[2].held == 2 { fake.listed[2].focused = false }
+        fake.onKey = { usage, shift in
+            onKey(usage, shift)
+            if usage == 42 { fake.listed[0].value = "SAME".lowercased() }
         }
-        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did.count == 3, "a key after the focus left: \(fake.did)")
+        expect(last("type \(name) SAME", one) == "TEXT_DIFFERS", "a field that made something else of it, though another one holds the text")
+        fake.onKey = onKey
+
+        fake.listed[2].held = 3
         fake.did = []
-        fake.onKey = { _, _ in fake.listed[0].value += "x" }
-        let missed = one.run("type \(code) aB1!").lines
-        expect(missed.count == 1 && fake.did.count == 2, "a key that arrived elsewhere is the last one: \(missed) \(fake.did)")
-        fake.onKey = { _, _ in }
-        fake.onTouch = { _ in for place in fake.listed.indices { fake.listed[place].focused = false } }
-        fake.did = []
-        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == ["set "], "no key without the focus")
-        // Another field that holds the text already does not count.
-        fake.listed[1] = part(2, "AXTextField", "Other", 0, 200, value: "same")
-        expect(last("type \(name) same", one) == "TEXT_DIFFERS", "another field's text")
+        let lines = one.run("type \(code) aB1!").lines
+        let start = ["set ", "key 27", "key 42"]
+        expect(lines.last?.hasSuffix(" OK") == true && fake.listed[2].held == 4, "a protected field holds as many characters: \(lines)")
+        expect(fake.did == start + ["key 4", "key 5 shift", "key 30", "key 30 shift"], "a protected field gets keys: \(fake.did)")
+        expect(!lines.joined().contains("aB1!"), "and is not told")
+        // In the app and in a page, whose fields tell no focus of their own.
+        for pid in [1, 2] as [Int32] {
+            fake.listed[2].pid = pid
+            let code = ref("Code", one)
+            // The focus goes to another field right after the touch, or never comes.
+            for other in [1, nil] as [Int?] {
+                fake.listed[1].value = "SAME"
+                fake.onTouch = { onTouch($0); focus = other; if pid == 1 { fake.listed[2].focused = false } }
+                fake.did = []
+                let missed = one.run("type \(code) aB1!").lines
+                expect(missed.count == 1 && missed[0].hasSuffix("TEXT_DIFFERS"), "keys that do not arrive: \(missed)")
+                expect(fake.did == (pid == 1 ? ["set "] : ["set ", "key 27"]), "none of the text's own is sent: \(fake.did)")
+            }
+            // It goes away after the second key: the third is not sent.
+            fake.onTouch = onTouch
+            fake.onKey = { usage, shift in
+                onKey(usage, shift)
+                if usage == 5 { focus = 1; if pid == 1 { fake.listed[2].focused = false } }
+            }
+            fake.did = []
+            expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS", "the focus left")
+            expect(fake.did == start + ["key 4", "key 5 shift"] + (pid == 1 ? [] : ["key 30"]), "keys after the focus left: \(fake.did)")
+            // The field starts to show its text.
+            fake.onKey = { usage, shift in onKey(usage, shift); if usage == 4 { fake.listed[2].subrole = "" } }
+            fake.did = []
+            expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == start + ["key 4"], "a field that is no longer protected: \(fake.did)")
+            fake.listed[2].subrole = "AXSecureTextField"
+            fake.onKey = onKey
+        }
         fake.listed[0].enabled = false
         expect(last("type \(name) x", one) == "NOT_EDITABLE", "a disabled field")
         fake.did = []
-        expect(last("type \(code) ä", one) == "INVALID_REQUEST" && fake.did.isEmpty, "a character without a key is refused before anything is typed")
+        expect(last("type \(ref("Code", one)) ä", one) == "INVALID_REQUEST" && fake.did.isEmpty, "a character without a key is refused before anything is typed")
         expect(key("~")! == (53, true) && key("0")! == (39, false) && key("?")! == (56, true) && key("\\")! == (49, false)
                && key("_")! == (45, true) && key(":")! == (51, true) && key(" ")! == (44, false) && key("|")! == (49, true), "the keys")
     }

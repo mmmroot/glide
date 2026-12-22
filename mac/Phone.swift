@@ -349,9 +349,9 @@ final class Phone {
         try touch(spot(1), of: size, turn, .end)
     }
 
-    // Replaces what the field holds. The text is set with one character too many, which the Backspace key then takes
-    // away: to the app that is somebody editing. A protected field may empty itself at that, so it is emptied and
-    // typed into key by key; it is never read back.
+    // Replaces what the field holds. Setting the text does not need the focus and an app may not notice it, so an x is
+    // typed after it and taken away again: to the app that is somebody editing, and it shows that keys arrive in this
+    // field. A protected field is emptied, and after the x typed into key by key; it is never read back.
     private func type(_ text: String, into ref: String, _ lines: inout [String]) throws {
         let before = try read(), part = try locate(ref, in: before)
         guard fields.contains(part.role), part.enabled else { throw Outcome.notEditable }
@@ -359,27 +359,27 @@ final class Phone {
         guard !secret || keys.allSatisfy({ $0 != nil }) else { throw Outcome.arguments }
         try tap(try reach(ref, in: before))
         pause(0.5)
-        try screen.set(secret ? "" : text + ".", in: part)
-        pause(0.1)
-        // Keys go wherever the focus is, so the field has to hold what was set, and each key of a protected one has to
-        // arrive in it before the next is sent.
+        // Keys go wherever the focus is, so each one has to arrive in the field before the next is sent.
         func holds(_ check: (Part) -> Bool) throws {
             for _ in 0..<25 {
-                if let field = try screen.again(part), field.subrole == part.subrole,
+                // (A page tells the focus of everything in it.)
+                if let field = try screen.again(part), field.key == part.key, field.subrole == part.subrole,
                    field.focused || field.pid != before.app.pid, check(field) { return }
                 pause(0.02)
             }
             throw Outcome.differs
         }
+        try screen.set(secret ? "" : text, in: part)
+        try holds { secret ? $0.held == 0 : $0.value == text }
+        try screen.press(usage: 27, shift: false)
+        try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && $0.value.hasPrefix(text) }
+        try screen.press(usage: 42, shift: false)
         if secret {
             try holds { $0.held == 0 }
             for (count, (usage, shift)) in keys.compactMap({ $0 }).enumerated() {
                 try screen.press(usage: usage, shift: shift)
                 try holds { $0.held == count + 1 }
             }
-        } else {
-            try holds { $0.value == text + "." }
-            try screen.press(usage: 42, shift: false)
         }
         let after = try settled(since: before)
         lines = told(before, after.reading) + partly(before.partly ? before : after.reading) + (after.resting ? [] : ["STILL_CHANGING"])

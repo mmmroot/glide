@@ -145,7 +145,8 @@ final class Simulator: PhoneScreen {
                         spot: (element.value(forKey: "accessibilityActivationPoint") as? NSValue)?.pointValue)
         // Written as dots, one for each.
         if secure { part.held = text("accessibilityValue").filter { $0 == "•" }.count }
-        if !part.frame.minX.isFinite || !part.frame.minY.isFinite || !part.frame.width.isFinite || !part.frame.height.isFinite { part.frame = .zero }
+        let frame = part.frame      // One that is no place at all would not fit a number later.
+        if ![frame.minX, frame.minY, frame.width, frame.height].allSatisfy({ abs($0) < 1_000_000 }) { part.frame = .zero }
         if part.spot == .zero { part.spot = nil }    // None told.
         known[key] = part
         return part
@@ -330,7 +331,8 @@ enum GlideIOS {
             guard let udid = UUID(uuidString: arguments[0])?.uuidString else { throw Outcome.arguments }
             // One at a time on a simulator: two operators would act on each other's screens.
             let lock = Darwin.open(try privateFolder() + "/ios-\(udid).lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-            guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Outcome.running }
+            guard lock >= 0 else { throw Outcome.place }
+            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Outcome.running }
             let phone = Phone(try Simulator(udid), now: { ProcessInfo.processInfo.systemUptime },
                               pause: { Thread.sleep(forTimeInterval: $0) })
             while let line = readLine() {
