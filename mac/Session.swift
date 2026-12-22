@@ -161,6 +161,9 @@ final class Link {
     var managed = Set<String>()
     var notes = [String]()
     var leaving: String?
+    // Set when the wire says the connection is closed. From then on nothing is sent, and every call fails the same
+    // way, also where the caller ignores the failure of a single call.
+    private(set) var closed = false
     private let now: () -> TimeInterval
 
     init(_ wire: Wire, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
@@ -182,6 +185,15 @@ final class Link {
 
     func call(_ method: Method, _ params: Fields = [:], on session: String? = nil,
               until deadline: TimeInterval) throws -> Fields {
+        guard !closed else { throw Outcome.identity }
+        do { return try exchange(method, params, session, deadline) } catch Outcome.identity {
+            closed = true
+            throw Outcome.identity
+        }
+    }
+
+    private func exchange(_ method: Method, _ params: Fields, _ session: String?,
+                          _ deadline: TimeInterval) throws -> Fields {
         let id = try post(method, params, session, deadline)
         while true {
             let text = try wire.receive(until: deadline)
@@ -393,6 +405,12 @@ final class Session {
                 // A closed connection or another Chrome cannot be recovered from inside this session.
                 if reason == .identity { over = true }
                 outcome = reason.rawValue
+            }
+            // A step may take a closed connection for something milder; the session is over all the same.
+            if link.closed {
+                abandon()
+                reply = []
+                outcome = Outcome.identity.rawValue
             }
         }
         // Notes are taken here and not emptied earlier, so one made between commands is not lost.

@@ -18,6 +18,8 @@ final class Browser: Wire {
     var queue = [String]()
     var created = 0
     var closed = false
+    var down = false
+    var refused = 0
     var success: Any? = true
     var scroll = 0.0
     var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0]
@@ -28,6 +30,10 @@ final class Browser: Wire {
     }
 
     func send(_ text: String, until deadline: TimeInterval) throws {
+        if down {
+            refused += 1
+            throw Outcome.identity
+        }
         deadlines.append(deadline)
         let frame = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! Fields
         let method = frame["method"] as! String, params = frame["params"] as! Fields, id = frame["id"] as! Int
@@ -1141,6 +1147,54 @@ func watchChecks() {
         let start = browser.sent.count
         expect(session.run("quit") == ["DONE 4 CHROME_UNAVAILABLE"] && session.over)
         expect(browser.names(from: start).filter { $0 != "Target.getTargets" }.count == 1)
+    }
+    // The window is closed and focus handed back, then the connection closes while the tabs are released: the
+    // note still comes, the second tab is sent nothing, and the outcome says Chrome is gone.
+    for scene in ["quit", "observe h1", "tick"] {
+        let (browser, seat, session) = held()
+        browser.order.append("T2")
+        browser.pages["T2"] = ("https://example.com/two", nil)
+        expect(session.run("hold https://example.com/two").first == "HELD h2")
+        expect(session.run("click h1 1").last == "DONE 4 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        browser.hooks["Target.detachFromTarget"] = { browser, _ in browser.closed = true }
+        let start = browser.sent.count
+        if scene == "tick" {
+            session.tick()
+            expect(session.over && !session.verdict && session.watchEnd == nil)
+        }
+        expect(session.run(scene == "tick" ? "observe h1" : scene) == ["FOCUS RESTORED", "DONE 5 CHROME_UNAVAILABLE"])
+        expect(session.over && seat.activated == [900])
+        expect(browser.names(from: start) == ["Target.getTargets", "Target.closeTarget", "Target.detachFromTarget"])
+    }
+    // The sending side learns of the closed connection first: one refused frame, then nothing is tried again.
+    do {
+        let (browser, _, session) = held()
+        browser.order.append("T2")
+        browser.pages["T2"] = ("https://example.com/two", nil)
+        expect(session.run("hold https://example.com/two").first == "HELD h2")
+        browser.down = true
+        let start = browser.sent.count
+        expect(session.run("quit") == ["DONE 4 CHROME_UNAVAILABLE"] && session.over && browser.refused == 1)
+        expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"] && browser.refused == 1)
+        expect(browser.sent.count == start)
+    }
+    // A step that ignores the failure of one call still ends the session when that failure was a closed connection.
+    for method in ["DOM.describeNode", "DOM.getNodeForLocation"] {
+        let (browser, _, session) = held()
+        browser.hooks[method] = { browser, _ in browser.closed = true }
+        let start = browser.sent.count
+        expect(session.run("click h1 1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over)
+        expect(browser.names(from: start).last == method)
+    }
+    // A tab that cannot be taken because the connection closed is not sent a detach either.
+    do {
+        let (browser, _, session) = world()
+        browser.hooks["Emulation.setFocusEmulationEnabled"] = { browser, _ in browser.closed = true }
+        expect(session.run("hold https://example.com/app") == ["DONE 1 CHROME_UNAVAILABLE"] && session.over)
+        expect(browser.names().last == "Emulation.setFocusEmulationEnabled")
     }
     // Any other command reports a failing check as its own outcome and changes nothing.
     do {
