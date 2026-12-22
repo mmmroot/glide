@@ -21,6 +21,7 @@ enum Method: String, CaseIterable {
     case interceptFiles = "Page.setInterceptFileChooserDialog"
     case dialog = "Page.handleJavaScriptDialog"
     case layout = "Page.getLayoutMetrics"
+    case capture = "Page.captureScreenshot"
 }
 
 typealias Fields = [String: Any]
@@ -230,6 +231,9 @@ struct Desk {
     var activate: (pid_t) -> Bool
     var now: () -> TimeInterval
     var pause: (TimeInterval) -> Void
+    // Stores a picture and answers where it is; removes one it stored.
+    var keep: (Data) throws -> String = { _ in throw Outcome.place }
+    var drop: (String) -> Void = { _ in }
 }
 
 struct Element: Equatable {
@@ -326,6 +330,43 @@ func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> (lines: 
     return (lines, elements)
 }
 
+// Whether a picture of this page could show what `observe` never prints: a password, one-time-code or card field
+// that holds a value. Every node of the tree that holds a value counts, whatever its role and listed by `observe`
+// or not, and what cannot be looked up counts as protected: a value without a node to ask about, more values than
+// are asked about, a tree too large.
+func guarded(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> Bool {
+    // A node holds no value only when it has none at all, or one in the single shape that says "empty": a type
+    // and, at most, a value that is null or an empty text, with nothing else beside them. Every other shape counts.
+    func valued(_ node: Fields) -> Bool {
+        guard let raw = node["value"], !(raw is NSNull) else { return false }
+        guard let fields = raw as? Fields, fields["type"] is String,
+              fields.keys.allSatisfy({ $0 == "type" || $0 == "value" }) else { return true }
+        guard let inner = fields["value"], !(inner is NSNull) else { return false }
+        return inner as? String != ""
+    }
+    guard nodes.count <= 20_000 else { return true }
+    var asked = 0
+    for node in nodes {
+        guard valued(node) else { continue }
+        asked += 1
+        guard asked <= 40, let backend = node["backendDOMNodeId"] as? Int else { return true }
+        if try secret(backend) { return true }
+    }
+    return false
+}
+
+// The pixel size of a PNG, read from its first chunk. Nil for anything that does not begin as a PNG must.
+func pngSize(_ data: Data) -> (width: Int, height: Int)? {
+    let bytes = [UInt8](data.prefix(33))
+    // The signature, then a 13-byte chunk named IHDR (with its checksum that makes 33 bytes).
+    guard bytes.count == 33, bytes[..<16].elementsEqual([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                                                         0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]) else { return nil }
+    func number(_ at: Int) -> Int { bytes[at..<at + 4].reduce(0) { $0 << 8 | Int($1) } }
+    let width = number(16), height = number(20)
+    guard (1...20_000).contains(width), (1...20_000).contains(height) else { return nil }
+    return (width, height)
+}
+
 private let keys: [String: Fields] = {
     func plain(_ key: String, _ code: Int) -> Fields { ["key": key, "code": key, "windowsVirtualKeyCode": code] }
     var table = ["Tab": plain("Tab", 9), "Escape": plain("Escape", 27), "Backspace": plain("Backspace", 8),
@@ -367,6 +408,8 @@ final class Session {
     private var before: pid_t?
     private var known = Set<String>()
     private var watched = [String: TimeInterval]()
+    // The pictures this session stored and has not removed yet, oldest first.
+    private var pictures = [String]()
     // The loop found a window while no command was running and ended the session; the next command carries the news.
     private(set) var verdict = false
     private(set) var over = false
@@ -411,10 +454,7 @@ final class Session {
                 reply = []
                 let reason = (error as? Outcome) ?? .incomplete
                 // A closed connection or another Chrome cannot be recovered from inside this session.
-                if reason == .identity {
-                    over = true
-                    lost = true
-                }
+                if reason == .identity { abandon() }
                 outcome = reason.rawValue
             }
             // A step may take a closed connection for something milder; the session is over all the same.
@@ -447,15 +487,18 @@ final class Session {
     }
 
     // Chrome is no longer the validated one: nothing more is sent to it.
-    private func abandon() {
+    func abandon() {
         finish()
         lost = true
     }
 
+    // Every ending passes here, and none leaves a picture behind.
     private func finish() {
         handles = [:]
         watched = [:]
         over = true
+        pictures.forEach(desk.drop)
+        pictures = []
     }
 
     // Releases every tab, but nothing is sent into a Chrome that is no longer the validated one, and a closed
@@ -508,6 +551,7 @@ final class Session {
             let (lines, elements) = try outline(try tree(handle)) { protected(try self.describe($0, handle).attributes) }
             handles[id]?.elements = elements
             return lines
+        case ("picture", 2): return [try picture(try held(fields[1]).1)]
         case ("click", 3): return try click(fields[1], fields[2])
         case ("type", 4...): return try type(fields[1], fields[2], fields.dropFirst(3).joined(separator: " "))
         case ("key", 3):
@@ -529,6 +573,35 @@ final class Session {
             return [handle.owned ? "CLOSED" : "RELEASED"]
         default: throw Outcome.arguments
         }
+    }
+
+    // A picture of the tab's page area, stored by the desk. It is a read: nothing is sent to the page. Nothing is
+    // stored unless the tab is on its origin and shows no protected value, both before and after the capture.
+    private func picture(_ handle: Handle) throws -> String {
+        func clear() throws {
+            _ = try prove(handle)
+            let hides = try guarded(try tree(handle)) { backend in
+                guard let node = try self.link.call(.describe, ["backendNodeId": backend], on: handle.channel,
+                                                    until: self.deadline)["node"] as? Fields else { throw Outcome.incomplete }
+                return protected(attributes(node))
+            }
+            guard !hides else { throw Outcome.protectedField }
+        }
+        try clear()
+        // The capture gets 5 s of the command's time, and the second look keeps the rest.
+        let limit = deadline
+        deadline = min(limit, desk.now() + 5)
+        let answer = Result { try link.call(.capture, ["format": "png"], on: handle.channel, until: deadline) }
+        deadline = limit
+        // 16 MiB of picture is 22,369,624 characters of base64; a longer answer is not decoded at all.
+        guard let coded = try answer.get()["data"] as? String, coded.utf8.count <= 22_369_624,
+              let data = Data(base64Encoded: coded), data.count <= 16 << 20, let size = pngSize(data) else { throw Outcome.incomplete }
+        try clear()
+        let path = try desk.keep(data)
+        // The oldest goes only once the new one is stored.
+        pictures.append(path)
+        if pictures.count > 8 { desk.drop(pictures.removeFirst()) }
+        return "PICTURE \(size.width) \(size.height) \(path)"
     }
 
     private func held(_ token: String) throws -> (Int, Handle) {

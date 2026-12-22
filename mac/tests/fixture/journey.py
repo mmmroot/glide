@@ -2,7 +2,7 @@
 """Times a fixed journey through `glide-chrome session` on the offline fixture. Evidence only, never a gate.
 
     mac/tests/fixture/serve.sh 47613 &
-    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve]
+    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture]
 
 It talks only to the session's standard input and output and names only the loopback fixture. With `serve` it
 starts a kept session (`glide-chrome serve`) instead and hands it every command with its own `glide-chrome send`,
@@ -14,12 +14,16 @@ session must survive other programs starting.
 With `popup` it then clicks the fixture's "Late popup" button, which opens a window 0.2 s after the click. That
 brings Chrome to the front for a moment, on purpose: the session has to close the window, hand focus back to the
 application that was in front, and report it with the next command. Run it only when that moment is acceptable.
+
+With `picture` it first opens the fixture's canvas page, takes two pictures a second apart with a click and a key
+in between, and checks that each is a PNG file only this user can read, that a filled one-time-code, password or card field
+refuses the picture, and, at the end, that the session removed its pictures. It never opens or prints a picture.
 """
-import atexit, re, statistics, subprocess, sys, time
+import atexit, os, re, stat, statistics, subprocess, sys, time
 
 binary, port, modes = sys.argv[1], int(sys.argv[2]), set(sys.argv[3:])
-if modes - {'popup', 'serve'}:
-    sys.exit('usage: journey.py BINARY PORT [popup] [serve]')
+if modes - {'popup', 'serve', 'picture'}:
+    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture]')
 kept = 'serve' in modes
 page = f'http://127.0.0.1:{port}/fixture/'
 
@@ -94,6 +98,50 @@ if first != 'READY':
     sys.exit('session: ' + first)
 time.sleep(1)  # whoever answered Chrome's window may be handing focus back
 before = front()
+pictures, pictured = [], ''
+if 'picture' in modes:
+    canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
+    for _ in range(40):
+        listing = must(f'observe {canvas}')[0]
+        if any('"Add one"' in text for text in listing):
+            break
+        time.sleep(0.05)
+    took = []
+    for shot in range(2):
+        lines, ms = must(f'picture {canvas}')
+        found = re.fullmatch(r'PICTURE (\d+) (\d+) (/.+\.png)', lines[0])
+        if not found:
+            sys.exit(f'picture: unexpected reply shape ({len(lines)} lines)')
+        info = os.lstat(found.group(3))
+        with open(found.group(3), 'rb') as file:
+            head = file.read(8)
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o7777 != 0o600 or head != b'\x89PNG\r\n\x1a\n':
+            sys.exit('picture: not a PNG file of mode 0600')
+        pictures.append(found.group(3))
+        took.append((round(ms), found.group(1) + 'x' + found.group(2), info.st_size))
+        if shot == 0:
+            must(f'click {canvas} {control(listing, "Add one")}')
+            must(f'key {canvas} ArrowLeft')
+            time.sleep(1)
+    must(f'click {canvas} {control(listing, "Fill code")}')
+    refused = run(f'picture {canvas}')[0]
+    if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
+        sys.exit(f'picture with a filled one-time-code field: {refused[-1]}')
+    run(f'close {canvas}')
+    # A page with a link and no field gives a picture; pages with a filled password or card field do not.
+    for other in ('more', 'secret', 'card'):
+        tab = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/{other}/')[0][0]).group(0)
+        for _ in range(40):
+            if len(must(f'observe {tab}')[0]) > 2:
+                break
+            time.sleep(0.05)
+        answer = run(f'picture {tab}')[0]
+        if other == 'more' and answer[-1].endswith(' OK'):
+            pictures.append(re.fullmatch(r'PICTURE \d+ \d+ (/.+\.png)', answer[0]).group(1))
+        elif answer[-1].split(' ')[-1] != 'PROTECTED_FIELD' or other == 'more':
+            sys.exit(f'picture of the {other} page: {answer[-1]}')
+        run(f'close {tab}')
+    pictured = f'pictures (ms, size, bytes): {took}; refused with a filled code, password and card field; frontmost application {"unchanged" if front() == before else "CHANGED"}'
 handle = re.search(r'h\d+', must(f'open {page}')[0][0]).group(0)
 for _ in range(40):
     listing = must(f'observe {handle}')[0]
@@ -111,6 +159,11 @@ for step in range(20):
 times['observe'].append(must(f'observe {handle}')[1])
 listing = must(f'observe {handle}')[0]
 counted = next((text for text in listing if 'Count' in text or '"10"' in text), '')
+if 'picture' in modes:
+    # This page has a filled password field beside its ordinary ones.
+    refused = run(f'picture {handle}')[0]
+    if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
+        sys.exit(f'picture of the fixture page: {refused[-1]}')
 verdict = ''
 if 'popup' in modes:
     before = front()
@@ -128,8 +181,16 @@ if 'popup' in modes:
 else:
     run(f'close {handle}')
     run('quit')
+    if pictures:
+        session.wait(timeout=15) if not kept else time.sleep(1)
+        left = [path for path in pictures if os.path.lexists(path)]
+        pictured += f'; pictures left after quit: {len(left)} of {len(pictures)}'
+        if left:
+            sys.exit(pictured)
 total = sum(sum(values) for values in times.values())
 print('median ms:', {kind: round(statistics.median(values), 1) for kind, values in times.items()}, 'total', round(total, 1))
 print('commands answered: 21 of 21; frontmost application changed during', changed, 'of 20 steps;', counted)
+if pictured:
+    print(pictured)
 if verdict:
     print(verdict)

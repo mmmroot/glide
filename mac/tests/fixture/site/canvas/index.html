@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Glide fixture: canvas</title>
+<h1>Canvas</h1>
+<p><button id="add">Add one</button> <button id="fill">Fill code</button> <label>Code <input id="code" autocomplete="one-time-code"></label></p>
+<canvas id="board" width="600" height="200" style="border: 1px solid #000"></canvas>
+<script>
+// Everything a picture has to show is drawn, not listed: frames, timer ticks, clicks and keys.
+let frames = 0, ticks = 0, clicks = 0, keys = '';
+const pen = document.getElementById('board').getContext('2d');
+function draw() {
+  pen.fillStyle = '#fff'; pen.fillRect(0, 0, 600, 200);
+  pen.fillStyle = '#000'; pen.font = '28px monospace';
+  pen.fillText('frames ' + frames, 10, 40);
+  pen.fillText('ticks ' + ticks, 10, 80);
+  pen.fillText('clicks ' + clicks + ' keys ' + keys, 10, 120);
+  pen.fillText(document.visibilityState + (document.hasFocus() ? ' focused' : ' unfocused'), 10, 160);
+}
+function frame() { frames++; draw(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+setInterval(() => { ticks++; draw(); }, 100);
+document.getElementById('add').onclick = () => { clicks++; draw(); };
+// Glide does not type into a one-time-code field, so the page fills its own (with a made-up value).
+document.getElementById('fill').onclick = () => { document.getElementById('code').value = '000000'; };
+document.addEventListener('keydown', event => { keys = (keys + event.key[0]).slice(-8); draw(); });
+draw();
+</script>

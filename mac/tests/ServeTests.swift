@@ -118,6 +118,7 @@ func serveChecks() throws {
     stopChecks()
     try folderChecks()
     try socketChecks()
+    try pictureFolderChecks()
 }
 
 func pumpChecks() throws {
@@ -159,7 +160,7 @@ func pumpChecks() throws {
             seat.clock += wait
             return nil
         }
-        expect(!well && asked == 5 && seat.clock == 1200 && !session.over && browser.sent.count == start)
+        expect(!well && asked == 5 && seat.clock == 1200 && session.over && session.lost && browser.sent.count == start)
     }
     // That question is not asked while a window check is owed: the check runs instead.
     do {
@@ -199,7 +200,7 @@ func pumpChecks() throws {
         let (browser, seat, session) = held()
         let start = browser.sent.count
         expect(!pump(session, idleLimit: nil, now: { seat.clock }, next: scripted(seat, [{ .lost }])))
-        expect(browser.sent.count == start && !session.over)
+        expect(browser.sent.count == start && session.over && session.lost)
     }
     // A reply that cannot be delivered ends the loop, and the tabs are released.
     do {
@@ -710,5 +711,145 @@ func socketChecks() throws {
         let strict = try serving(parent, peer: getuid() + 1) { _ in expect(false); return ["DONE 1 OK"] }
         expect(ask("observe h1") == ["INCOMPLETE"])
         strict.end()
+    }
+}
+
+func pictureFolderChecks() throws {
+    let files = FileManager.default
+    func bits(_ path: String) -> mode_t? { mode(path).map { $0 & 0o7777 } }
+    func names(_ folder: String) -> [String] { ((try? files.contentsOfDirectory(atPath: folder)) ?? []).sorted() }
+    let form = #"\A/tmp/g-[0-9a-f]+/Glide/pictures/p-[1-9][0-9]*-[0-9a-f]{16}\.png\z"#
+
+    // A picture is stored whole in a 0700 folder as a 0600 file with a name nobody can guess, and only what this
+    // process stored there is removed again.
+    do {
+        let parent = shortFolder(), folder = parent + "/Glide/pictures"
+        defer { try? files.removeItem(atPath: parent) }
+        let pictures = Pictures(parent: parent)
+        expect(mode(parent + "/Glide") == nil)
+        let one = try pictures.save(Data("one".utf8)), two = try pictures.save(Data(repeating: 7, count: 300_000))
+        expect(bits(parent + "/Glide") == 0o700 && bits(folder) == 0o700 && bits(one) == 0o600 && bits(two) == 0o600)
+        expect(one != two && [one, two].allSatisfy { $0.range(of: form, options: .regularExpression) != nil && $0.contains("/p-\(getpid())-") })
+        expect(files.contents(atPath: one) == Data("one".utf8) && files.contents(atPath: two) == Data(repeating: 7, count: 300_000))
+        // Nothing is stored for an empty picture.
+        rejects(.place) { _ = try pictures.save(Data()) }
+        expect(names(folder).count == 2)
+        // Other paths and other names stay: a note, another process's picture, the same name elsewhere, a path that
+        // only leads here.
+        let name = String(two.dropFirst(folder.count + 1)), other = "p-1-0123456789abcdef.png", loose = "p-\(getpid())-note"
+        expect(mkdir(parent + "/else", 0o700) == 0)
+        for path in [folder + "/note.txt", folder + "/" + other, folder + "/" + loose, parent + "/else/" + name] {
+            expect(files.createFile(atPath: path, contents: nil))
+        }
+        for path in [folder + "/note.txt", folder + "/" + other, folder + "/" + loose, parent + "/else/" + name, folder + "/../pictures/" + name,
+                     parent + "/Glide/picturex/" + name,
+                     parent + "/Glide/./pictures/" + name, folder + "/", folder, "", name, two + "/", two + "x"] { pictures.remove(path) }
+        expect(names(folder) == [String(one.dropFirst(folder.count + 1)), name, "note.txt", other, loose].sorted() && names(parent + "/else") == [name])
+        pictures.remove(one)
+        expect(mode(one) == nil && mode(two) != nil)
+        pictures.remove(two)
+        pictures.remove(two)
+        expect(names(folder) == ["note.txt", other, loose].sorted())
+    }
+    // The folders must be what they are meant to be, at the first picture and at every later one. What is in the
+    // way is refused and left as it is, and nothing is made beside or inside it.
+    for trouble in ["parent open", "glide link", "glide loose", "link", "file", "loose", "glide swapped", "glide loosened",
+                    "swapped", "loosened", "linked"] {
+        let parent = shortFolder(), glide = parent + "/Glide", folder = glide + "/pictures", aside = shortFolder()
+        defer {
+            try? files.removeItem(atPath: parent)
+            try? files.removeItem(atPath: aside)
+        }
+        let pictures = Pictures(parent: parent)
+        if !["parent open", "glide link"].contains(trouble) { expect(mkdir(glide, 0o700) == 0) }
+        switch trouble {
+        case "parent open": expect(chmod(parent, 0o777) == 0)
+        case "glide link": expect(symlink(aside, glide) == 0)
+        case "glide loose": expect(chmod(glide, 0o750) == 0)
+        case "link": expect(symlink(aside, folder) == 0)
+        case "file": expect(files.createFile(atPath: folder, contents: nil))
+        case "loose": expect(mkdir(folder, 0o700) == 0 && chmod(folder, 0o755) == 0)
+        default: break
+        }
+        rejects(.place) {
+            _ = try pictures.save(Data("x".utf8)) { step in
+                switch (trouble, step) {
+                case ("glide swapped", "glide"): expect(rename(glide, glide + ".old") == 0 && mkdir(glide, 0o700) == 0)
+                case ("glide loosened", "glide"): expect(chmod(glide, 0o770) == 0)
+                case ("swapped", "pictures"): expect(rename(folder, folder + ".old") == 0 && mkdir(folder, 0o700) == 0)
+                case ("loosened", "pictures"): expect(chmod(folder, 0o701) == 0)
+                case ("linked", "pictures"): expect(rename(folder, aside + "/moved") == 0 && symlink(aside + "/moved", folder) == 0)
+                default: break
+                }
+            }
+        }
+        // No picture anywhere, and no `pictures` folder made in a `Glide` that did not pass.
+        expect(names(aside).allSatisfy { names(aside + "/" + $0).isEmpty } && names(folder).isEmpty && names(folder + ".old").isEmpty)
+        expect(mode(glide + ".old/pictures") == nil)
+        if ["parent open", "glide link", "glide loose", "glide swapped", "glide loosened"].contains(trouble) {
+            expect(names(aside).isEmpty && (mode(folder) == nil || trouble == "glide swapped" && names(glide).isEmpty))
+        }
+        if trouble == "file" { expect(mode(folder).map { $0 & S_IFMT } == S_IFREG) }
+        if trouble == "loose" { expect(bits(folder) == 0o755) }
+    }
+    // Between two pictures: a folder that was loosened takes no more, and takes them again once it is put right;
+    // a folder that was moved away is not written to through the old descriptor.
+    do {
+        let parent = shortFolder(), folder = parent + "/Glide/pictures"
+        defer { try? files.removeItem(atPath: parent) }
+        let pictures = Pictures(parent: parent)
+        let one = try pictures.save(Data("one".utf8))
+        for (path, loose) in [(folder, mode_t(0o750)), (parent + "/Glide", 0o750), (parent, 0o777)] {
+            let before = bits(path)!
+            expect(chmod(path, loose) == 0)
+            rejects(.place) { _ = try pictures.save(Data("x".utf8)) }
+            expect(names(folder).count == 1 && chmod(path, before) == 0)
+        }
+        // A picture stored before the folder stopped passing is still removed when the session ends then.
+        let kept = try pictures.save(Data("kept".utf8))
+        expect(chmod(folder, 0o750) == 0)
+        rejects(.place) { _ = try pictures.save(Data("x".utf8)) }
+        pictures.remove(kept)
+        expect(mode(kept) == nil && names(folder).count == 1 && chmod(folder, 0o700) == 0)
+        let two = try pictures.save(Data("two".utf8))
+        expect(names(folder).count == 2 && files.contents(atPath: two) == Data("two".utf8))
+        expect(rename(folder, folder + ".old") == 0 && mkdir(folder, 0o700) == 0)
+        let three = try pictures.save(Data("three".utf8))
+        expect(names(folder + ".old").count == 2 && names(folder) == [String(three.dropFirst(folder.count + 1))])
+        expect(mode(one) == nil && files.contents(atPath: three) == Data("three".utf8))
+    }
+    // What a killed session left is removed at the first picture: ordinary files named as pictures are named whose
+    // process is gone. Everything else stays.
+    do {
+        let parent = shortFolder(), folder = parent + "/Glide/pictures", aside = shortFolder()
+        defer {
+            try? files.removeItem(atPath: parent)
+            try? files.removeItem(atPath: aside)
+        }
+        expect(mkdir(parent + "/Glide", 0o700) == 0 && mkdir(folder, 0o700) == 0)
+        // A process that has ended: its number is not given out again at once.
+        let ended = Process()
+        ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try ended.run()
+        ended.waitUntilExit()
+        let gone = ended.processIdentifier, tail = "-0123456789abcdef.png"
+        expect(gone > 0 && kill(gone, 0) != 0)
+        let stale = ["p-\(gone)" + tail, "p-\(gone)-ffffffffffffffff.png"]
+        let stay = ["p-\(getpid())" + tail, "p-1" + tail, "p-0" + tail, "p-0\(gone)" + tail, "p--\(gone)" + tail, "p-99999999999" + tail,
+                    "p-\(gone)-AAAAAAAAAAAAAAAA.png", "p-\(gone)-0123456789abcde.png", "p-\(gone)" + tail + ".txt", "x-p-\(gone)" + tail, "note.txt"]
+        for name in stale + stay { expect(files.createFile(atPath: folder + "/" + name, contents: Data("old".utf8))) }
+        // A folder and a link that carry such a name are not ordinary files.
+        expect(mkdir(folder + "/p-\(gone)-00000000000000aa.png", 0o700) == 0)
+        expect(files.createFile(atPath: aside + "/kept", contents: nil) && symlink(aside + "/kept", folder + "/p-\(gone)-00000000000000bb.png") == 0)
+        let pictures = Pictures(parent: parent)
+        let fresh = try pictures.save(Data("new".utf8))
+        let left = (stay + ["p-\(gone)-00000000000000aa.png", "p-\(gone)-00000000000000bb.png", String(fresh.dropFirst(folder.count + 1))]).sorted()
+        expect(names(folder) == left && names(aside) == ["kept"])
+        // The folder still serves after the sweep, and the sweep does not run again on a folder that still holds.
+        expect(files.createFile(atPath: folder + "/" + stale[0], contents: nil))
+        let next = try pictures.save(Data("next".utf8))
+        expect(files.contents(atPath: next) == Data("next".utf8) && mode(folder + "/" + stale[0]) != nil)
+        pictures.remove(fresh)
+        expect(mode(fresh) == nil && mode(next) != nil)
     }
 }
