@@ -98,6 +98,12 @@ func asked<T>(on loop: CFRunLoop, within limit: TimeInterval, _ ask: @escaping (
     return answer.value
 }
 
+// How a send ended. No completion in time is the step's time running out; a completion with an error means the
+// connection is gone, whether or not the reading side has heard of it yet.
+func sendOutcome(completed: Bool, failed: Bool) -> Outcome? {
+    !completed ? .incomplete : failed ? .identity : nil
+}
+
 func validatedInstance<T>(among candidates: [T], _ isValidated: (T) -> Bool) throws -> T {
     let same = candidates.filter(isValidated)
     guard same.count == 1 else { throw Outcome.identity }
@@ -381,6 +387,7 @@ final class Session {
 
     func run(_ line: String) -> [String] {
         commands += 1
+        owed = false
         deadline = desk.now() + 15
         var reply = [String]()
         var outcome = "OK"
@@ -419,10 +426,15 @@ final class Session {
         return reply + notes + ["DONE \(commands) \(outcome)"]
     }
 
+    // The loop's own check ended the session and no command has reported it yet: a window that was found, or a
+    // Chrome or connection that is gone. The session loop goes on for the one command that reports it.
+    private(set) var owed = false
+
     // The session loop calls this when it wakes with nothing to read while a window check is still owed.
     func tick() {
         guard !over, !watched.isEmpty else { return }
         deadline = desk.now() + 2
+        defer { owed = over }
         guard (try? desk.identity()) == chrome else { return abandon() }
         do { try sweep() } catch Outcome.focusTaken { verdict = true } catch Outcome.identity { abandon() } catch {}
     }

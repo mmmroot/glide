@@ -1076,7 +1076,7 @@ func watchChecks() {
         popup(browser)
         seat.front = 45
         session.tick()
-        expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.over && session.verdict)
+        expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.over && session.verdict && session.owed)
         let start = browser.sent.count
         expect(session.run(next) == ["FOCUS RESTORED", "DONE 4 FOCUS_TAKEN"] && browser.sent.count == start && !session.verdict)
         expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"] && browser.sent.count == start)
@@ -1163,10 +1163,11 @@ func watchChecks() {
         let start = browser.sent.count
         if scene == "tick" {
             session.tick()
-            expect(session.over && !session.verdict && session.watchEnd == nil)
+            // The loop must go on for one more command, or the note and the outcome would never be printed.
+            expect(session.over && !session.verdict && session.watchEnd == nil && session.owed)
         }
         expect(session.run(scene == "tick" ? "observe h1" : scene) == ["FOCUS RESTORED", "DONE 5 CHROME_UNAVAILABLE"])
-        expect(session.over && seat.activated == [900])
+        expect(session.over && !session.owed && seat.activated == [900])
         expect(browser.names(from: start) == ["Target.getTargets", "Target.closeTarget", "Target.detachFromTarget"])
     }
     // The sending side learns of the closed connection first: one refused frame, then nothing is tried again.
@@ -1188,6 +1189,37 @@ func watchChecks() {
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over)
         expect(browser.names(from: start).last == method)
+    }
+    // A new tab whose set-up fails for another reason, and whose detach then finds the connection closed, is not
+    // sent a close.
+    do {
+        let (browser, _, session) = held()
+        browser.fail.insert("Emulation.setFocusEmulationEnabled")
+        browser.hooks["Target.detachFromTarget"] = { browser, _ in browser.closed = true }
+        expect(session.run("open https://example.com/n") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over)
+        expect(browser.names().last == "Target.detachFromTarget" && closedTabs(browser).isEmpty)
+    }
+    // A page dialog arrives and the answer to it finds the connection closed: no note, nothing more is sent.
+    do {
+        let (browser, _, session) = held()
+        browser.events["Target.getTargets"] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "alert"]]]
+        browser.hooks["Target.getTargets"] = { browser, _ in browser.down = true }
+        let start = browser.sent.count
+        expect(session.run("click h1 1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over && !session.owed)
+        expect(browser.refused == 1 && browser.sent.count == start + 1)
+        expect(session.run("quit") == ["DONE 4 CHROME_UNAVAILABLE"] && browser.refused == 1)
+    }
+    // How a send ended.
+    expect(sendOutcome(completed: false, failed: false) == .incomplete && sendOutcome(completed: false, failed: true) == .incomplete)
+    expect(sendOutcome(completed: true, failed: true) == .identity && sendOutcome(completed: true, failed: false) == nil)
+    // Nothing is owed in an ordinary session, a window found between commands is.
+    do {
+        let (browser, seat, session) = held()
+        expect(!session.owed && session.run("click h1 1").last == "DONE 3 OK" && !session.owed)
+        seat.clock = 0.2
+        popup(browser)
+        session.tick()
+        expect(session.over && session.owed && session.run("quit").last == "DONE 4 FOCUS_TAKEN" && !session.owed)
     }
     // A tab that cannot be taken because the connection closed is not sent a detach either.
     do {
@@ -1307,7 +1339,7 @@ func watchChecks() {
         // 0.55 s after its step the first tab opens one: not this session's doing.
         popup(browser, "P1", opener: "T1")
         session.tick()
-        expect(closedTabs(browser).isEmpty && !session.over)
+        expect(closedTabs(browser).isEmpty && !session.over && !session.owed)
         // The second tab's step is 0.3 s old.
         popup(browser, "P2", opener: "N1")
         seat.front = 45
@@ -1386,9 +1418,9 @@ func watchChecks() {
         seat.front = 45
         browser.hooks["Target.closeTarget"] = { _, _ in seat.running = false }
         if way == "tick" { session.tick() } else { expect(session.run("observe h1") == ["DONE 4 CHROME_UNAVAILABLE"]) }
-        expect(closedTabs(browser) == ["P1"] && seat.activated.isEmpty && session.over && !session.verdict)
+        expect(closedTabs(browser) == ["P1"] && seat.activated.isEmpty && session.over && !session.verdict && session.owed == (way == "tick"))
         let start = browser.sent.count
-        expect(session.run("observe h1").last?.hasSuffix("CHROME_UNAVAILABLE") == true && browser.sent.count == start)
+        expect(session.run("observe h1").last?.hasSuffix("CHROME_UNAVAILABLE") == true && browser.sent.count == start && !session.owed)
     }
     // The loop does nothing more once Chrome is gone or the connection is closed.
     for scene in ["gone", "closed"] {
@@ -1400,7 +1432,7 @@ func watchChecks() {
         if scene == "gone" { seat.running = false } else { browser.closed = true }
         let start = browser.sent.count
         session.tick()
-        expect(session.over && !session.verdict && session.watchEnd == nil && seat.activated.isEmpty && closedTabs(browser).isEmpty)
+        expect(session.over && !session.verdict && session.watchEnd == nil && seat.activated.isEmpty && closedTabs(browser).isEmpty && session.owed)
         expect(browser.sent.count == start + (scene == "gone" ? 0 : 1))
         expect(session.run("observe h1") == ["DONE 4 CHROME_UNAVAILABLE"])
     }
@@ -1451,7 +1483,7 @@ func watchChecks() {
         seat.clock = 0.2
         popup(browser, "P1", opener: nil)
         session.tick()
-        expect(!session.over && !session.verdict && closedTabs(browser).isEmpty && seat.activated.isEmpty)
+        expect(!session.over && !session.verdict && closedTabs(browser).isEmpty && seat.activated.isEmpty && !session.owed)
         expect(session.run("observe h1").last == "DONE 4 OK")
     }
 
