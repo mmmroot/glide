@@ -9,18 +9,21 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GLIDE = os.environ.get('GLIDE', os.path.join(HERE, '..', '..', 'build', 'glide-chrome'))
 PAGE, FRAME = 'https://twetch.com/g/twetris', 'https://play.twetch.com/'
 
-# Places in the tab's picture. They hold for one size of the page area only; with another the script does not start.
-SIZE = (1920, 793)
-PLAY_FREE = (737, 621)
+# Places as they were in one picture, in which the game was MIDDLE from the left and went from UPPER down by HEIGHT.
+# The game grows with the height of the window, so in another picture the same places are found by scaling (`area`).
+MIDDLE, UPPER, HEIGHT = 907, 101, 684
+PLAY_FREE = {'play-free.png': (777, 629)}
 HEADER = {'moves-left.png': (746, 158), 'puzzle-goal.png': (875, 117)}
 LEFT, TOP, CELL = 763.5, 190.5, 28.9
 NEXT = (1005, 136, 1080, 172)
 ROWS, COLUMNS = 20, 10
+ALIKE = .75  # Measured: the right writing gives .84 or more at two window sizes, anything else at most .58.
 
 COLOURS = {'I': (40, 210, 230), 'O': (250, 215, 30), 'T': (200, 80, 235), 'S': (80, 210, 20), 'Z': (250, 75, 105),
            'J': (75, 125, 250), 'L': (250, 145, 20)}
@@ -33,6 +36,45 @@ class Stop(Exception):
 
 
 # --- Reading a picture. `pixel` answers the colour at a place.
+
+def area(size, pixel):
+    """Where the game is on its start screen: its middle, its upper edge and its height; None if it is not there."""
+    def game(x, y):
+        red, _, blue = pixel((x, y))[:3]
+        return red < 70 and 40 < blue < 210
+
+    def edge(x, y, step):
+        """The last place of the game going up or down; lines of up to five pixels do not end it."""
+        last = y
+        while 0 <= y < size[1] and abs(y - last) < 6:
+            if game(x, y):
+                last = y
+            y += step
+        return last
+    row, widest, begin = size[1] - 30, (0, 0), None
+    for x in range(size[0] + 1):
+        if x < size[0] and game(x, row):
+            begin = x if begin is None else begin
+        elif begin is not None:
+            widest, begin = max(widest, (begin, x), key=lambda run: run[1] - run[0]), None
+    if not 500 < widest[1] - widest[0] < 700:
+        return None
+    upper, lower = edge(widest[0] + 6, row, -1), edge(widest[0] + 6, row, 1)
+    return sum(widest) / 2, upper, lower - upper + 1
+
+
+def scaled(place, at):
+    """A place of the picture the numbers above come from, in a picture with the game at `place`."""
+    middle, upper, height = place
+    return middle + (at[0] - MIDDLE) * height / HEIGHT, upper + (at[1] - UPPER) * height / HEIGHT
+
+
+def alike(one, other):
+    """How well two rows of numbers follow each other: 1 is the same but for brightness and contrast."""
+    middle, centre = sum(one) / len(one), sum(other) / len(other)
+    spread = sum((a - middle) ** 2 for a in one) * sum((b - centre) ** 2 for b in other)
+    return sum((a - middle) * (b - centre) for a, b in zip(one, other)) / spread ** .5 if spread else 0
+
 
 def read(pixel):
     """The board as rows of 0 and 1, or None while something is drawn over it or fades."""
@@ -94,9 +136,9 @@ def turned(piece):
 
 
 def drops(board, piece):
-    """Every way to drop the piece: turns, left column, the turned piece, the board after it, full lines."""
+    """Every way to drop the piece: full lines, left column, the turned piece, the board after it."""
     seen = set()
-    for turns in range(4):
+    for _ in range(4):
         if piece not in seen:
             seen.add(piece)
             height, width = max(r for r, _ in piece) + 1, max(c for _, c in piece) + 1
@@ -113,7 +155,7 @@ def drops(board, piece):
                     after[top + r][left + c] = 1
                 kept = [row for row in after if not all(row)]
                 lines = ROWS - len(kept)
-                yield turns, left, piece, [[0] * COLUMNS for _ in range(lines)] + kept, lines
+                yield lines, left, piece, [[0] * COLUMNS for _ in range(lines)] + kept
         piece = turned(piece)
 
 
@@ -125,14 +167,23 @@ def score(board, lines):
 
 
 def choose(board, piece, following=None):
-    """The turns, left column and turned piece of the best drop, looking one piece ahead."""
+    """The left column and the turned piece of the best drop, looking one piece ahead."""
     def worth(drop):
-        later = max((score(d[3], d[4]) for d in drops(drop[3], following)), default=-99) if following else 0
-        return score(drop[3], drop[4]) + later
+        later = max((score(d[3], d[0]) for d in drops(drop[3], following)), default=float('-inf')) if following else 0
+        return score(drop[3], drop[0]) + later
     best = max(drops(board, piece), key=worth, default=None)
     if best is None:
         raise Stop('no room for the piece')
-    return best[:3]
+    return best[1], best[2]
+
+
+def turns(piece, wanted):
+    """How many turns lead from one shape to the other; None if none do."""
+    for count in range(4):
+        if piece == wanted:
+            return count
+        piece = turned(piece)
+    return None
 
 
 # --- Playing, through Glide's kept session.
@@ -148,11 +199,17 @@ def done(line):
     return reply
 
 
+def entries(tab):
+    """The entries of this game, anyone's, in the site's public list of transactions."""
+    return Counter(line.split('] ', 1)[1] for line in done('observe ' + tab)
+                   if re.match(r'\[\d+\] link "\d\d:\d\d game .* to .*twetris', line, re.I))
+
+
 class Game:
     def __init__(self):
-        from PIL import Image, ImageChops, ImageStat
-        self.image, self.chops, self.stat = Image, ImageChops, ImageStat
-        self.pieces = 0
+        from PIL import Image
+        self.image = Image
+        self.pieces, self.size, self.place = 0, None, None
         self.tab = done('open ' + PAGE)[0].split()[1]
         self.wait(lambda: f'frame "{FRAME}"' in send('observe ' + self.tab), 'the game does not load')
         self.frame = done(f'frame {self.tab} {FRAME}')[0].split()[1]
@@ -166,34 +223,48 @@ class Game:
 
     def picture(self):
         picture = self.image.open(done('picture ' + self.tab)[0].split(' ', 3)[3]).convert('RGB')
-        if picture.size != SIZE:
-            raise Stop(f'the page area is {picture.size[0]}x{picture.size[1]}, not {SIZE[0]}x{SIZE[1]}')
+        if picture.size != (self.size or picture.size):
+            raise Stop('the window changed its size')
         return picture
 
-    def shows(self, picture, name, at, limit):
-        stored = self.image.open(os.path.join(HERE, name)).convert('RGB')
-        part = picture.crop((*at, at[0] + stored.width, at[1] + stored.height))
-        return max(self.stat.Stat(self.chops.difference(stored, part)).mean) < limit
+    def shows(self, picture, names):
+        """Whether each stored piece of the game's own writing is at its place, give or take one pixel."""
+        def found(name, at):
+            stored = self.image.open(os.path.join(HERE, name)).convert('RGB')
+            for right in (0, -.5, .5, -1, 1):
+                for down in (0, -.5, .5, -1, 1):
+                    x, y = at[0] + right, at[1] + down
+                    box = (*scaled(self.place, (x, y)), *scaled(self.place, (x + stored.width, y + stored.height)))
+                    part = picture.resize(stored.size, self.image.Resampling.BOX, box)
+                    if alike(stored.tobytes(), part.tobytes()) >= ALIKE:
+                        return True
+            return False
+        return all(found(name, at) for name, at in names.items())
 
-    def entries(self):
-        """How many entries of this game the site's public list of transactions shows."""
-        return sum(bool(re.match(r'\[\d+\] link "\d\d:\d\d game .* to .*twetris', line, re.I))
-                   for line in send('observe ' + self.tab))
+    def ready(self):
+        picture = self.picture()
+        self.size, self.place = picture.size, area(picture.size, picture.getpixel)
+        return self.place is not None and self.shows(picture, PLAY_FREE)
 
     def start(self):
-        self.wait(lambda: self.shows(self.picture(), 'play-free.png', PLAY_FREE, 4), 'no PLAY FREE button where it was')
-        self.listed = self.entries()
-        done(f'point {self.frame} {PLAY_FREE[0] + 81} {PLAY_FREE[1] + 24}')
+        self.wait(self.ready, 'no PLAY FREE button where it should be')
+        self.listed = entries(self.tab)
+        (x, y), = PLAY_FREE.values()
+        x, y = scaled(self.place, (x + 41, y + 9))
+        done(f'point {self.frame} {int(x)} {int(y)}')
         time.sleep(.6)
 
     def look(self):
         for _ in range(12):
             picture = self.picture()
-            if all(self.shows(picture, name, at, 6) for name, at in HEADER.items()):
-                board = read(picture.getpixel)
+            if self.shows(picture, HEADER):
+                def pixel(at):
+                    x, y = scaled(self.place, at)
+                    return picture.getpixel((int(x), int(y)))
+                board = read(pixel)
                 parts = split(board) if board else None
                 if parts:
-                    return parts[0], parts[1], next_shape(picture.getpixel)
+                    return parts[0], parts[1], next_shape(pixel)
             time.sleep(.12)
         raise Stop('the free puzzle is no longer on the screen')
 
@@ -201,32 +272,30 @@ class Game:
         done(f'key {self.frame} {name}')
 
     def move(self):
-        piece, board, following = self.look()
-        first = normal(piece)
-        turns, left, wanted = choose(board, first, following)
-        for _ in range(turns):
-            self.key('ArrowUp')
-        for _ in range(4):
-            piece, now, _ = self.look()
-            if normal(piece) != wanted:
-                if normal(piece) == first:
-                    self.key('ArrowUp')
-                continue
-            across = left - min(c for _, c in piece)
-            if across == 0:
-                if now == board:
-                    self.key('Space')
-                    self.pieces += 1
+        piece, pile, following = self.look()
+        board = pile
+        left, wanted = choose(board, normal(piece), following)
+        for _ in range(6):
+            missing, across = turns(normal(piece), wanted), left - min(c for _, c in piece)
+            if board != pile or missing is None:
+                return  # Another piece already: choose again.
+            if not missing and not across:
+                self.key('Space')
+                self.pieces += 1
                 return
-            for _ in range(abs(across)):
-                self.key('ArrowRight' if across > 0 else 'ArrowLeft')
+            for _ in range(missing):
+                self.key('ArrowUp')
+            if not missing:
+                for _ in range(abs(across)):
+                    self.key('ArrowRight' if across > 0 else 'ArrowLeft')
+            piece, board, _ = self.look()
         raise Stop('the piece does not follow the keys')
 
     def play(self, limit=90):
         end = time.time() + limit
         while time.time() < end:
             self.move()
-            if self.pieces % 3 == 0 and self.entries() > self.listed:
+            if self.pieces % 3 == 0 and entries(self.tab) - self.listed:
                 raise Stop('a new entry of this game is in the public list of transactions')
             time.sleep(.25)
         raise Stop('time is up')

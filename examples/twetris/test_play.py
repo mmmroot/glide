@@ -39,10 +39,22 @@ assert {n: len(list(play.drops(board(), play.shape(n)))) for n in play.SHAPES} =
     {'I': 17, 'O': 9, 'T': 34, 'S': 17, 'Z': 17, 'J': 34, 'L': 34}
 
 # The upright bar goes into the well and clears four lines.
+bar, upright = play.shape('I'), play.turned(play.shape('I'))
 well = board(*['#########.'] * 4)
-assert play.choose(well, play.shape('I')) == (1, 9, play.turned(play.shape('I')))
-cleared = [d for d in play.drops(well, play.shape('I')) if d[4] == 4]
+assert play.choose(well, bar) == (9, upright) and play.turns(bar, upright) == 1
+cleared = [d for d in play.drops(well, bar) if d[0] == 4]
 assert len(cleared) == 1 and cleared[0][3] == board()
+assert play.turns(play.shape('J'), play.shape('J')) == 0 and play.turns(play.shape('J'), play.shape('L')) is None
+assert play.turns(play.turned(play.shape('T')), play.shape('T')) == 3
+
+# With the next piece known, a drop that leaves it no room is not taken while another leaves some, however bad.
+tight = [[int(mark == '#') for mark in line] for line in (
+    '..........', '.##.##..#.', '###.##.###', '.#...#####', '..##...#..', '##..#.#.#.', '.#####.#.#', '..########',
+    '.##...##.#', '.######.##', '#.##..#..#', '##.#..#.##', '.####..##.', '#####.....', '#...##.###', '######.#..',
+    '...#.#...#', '#.##.#####', '..###.###.', '##...#####')]
+left, wanted = play.choose(tight, play.shape('T'), play.shape('Z'))
+taken = next(d for d in play.drops(tight, play.shape('T')) if d[1:3] == (left, wanted))
+assert list(play.drops(taken[3], play.shape('Z')))
 
 # No room at all stops the game instead of guessing.
 try:
@@ -50,5 +62,78 @@ try:
     raise SystemExit('a full board was played')
 except play.Stop:
     pass
+
+# The game is found by its colour between the page's black, below a brighter banner, also with a thin line across.
+def page(at):
+    x, y = at
+    if not 300 <= x < 900 or y >= 780:
+        return 0, 0, 0
+    return (10, 80, 250) if y < 101 or y == 180 else (15, 25, 85)
+
+
+assert play.area((1200, 793), page) == (600, 101, 679)
+assert play.area((1200, 793), lambda at: (0, 0, 0)) is None
+assert play.scaled((907, 101, 684), (777, 629)) == (777, 629)
+assert play.scaled((1000, 0, 1368), (917, 151)) == (1020, 100)
+
+assert play.alike([1, 5, 9], [11, 15, 19]) > .99 > .5 > play.alike([1, 5, 9], [9, 5, 9])
+assert play.alike([5, 5, 5], [1, 2, 3]) == 0
+
+# Replies of Glide. Whatever is not OK stops the player, also while it reads the list of transactions.
+replies = []
+play.send = lambda line: replies
+listed = '[%d] link "15:06 game Someone @1 to Drop · Twetris"'
+replies[:] = [listed % 7, '[8] link "15:06 game Someone @1 to Input · Another"', 'text "twetris"', 'DONE 1 OK']
+before = play.entries('h1')
+assert sum(before.values()) == 1
+# The number of a line is not part of the entry; the same number of entries can still hold a new one.
+replies[:] = [listed % 9, 'DONE 2 OK']
+assert not play.entries('h1') - before
+replies[:] = [listed.replace('15:06', '15:07') % 7, 'DONE 3 OK']
+assert play.entries('h1') - before
+for bad in ([], ['DONE 4 INCOMPLETE'], ['DONE 5 LEFT_SITE'], ['NO_SESSION']):
+    replies[:] = bad
+    try:
+        play.entries('h1')
+        raise SystemExit(f'{bad} did not stop the player')
+    except play.Stop:
+        pass
+
+
+class Pretend(play.Game):
+    """A game without a browser. `lost` are the numbers of key presses that do not arrive."""
+    def __init__(self, name, pile, lost=(), swap=None):
+        self.piece, self.left, self.pile, self.lost, self.swap = play.shape(name), 3, pile, lost, swap
+        self.pieces, self.keys = 0, []
+
+    def look(self):
+        if self.swap and self.keys:
+            return {(r, c + 3) for r, c in play.shape(self.swap)}, board('##########'), None
+        return {(r, c + self.left) for r, c in self.piece}, self.pile, None
+
+    def key(self, name):
+        self.keys.append(name)
+        if len(self.keys) in self.lost:
+            return
+        if name == 'ArrowUp':
+            self.piece = play.turned(self.piece)
+        self.left += {'ArrowLeft': -1, 'ArrowRight': 1}.get(name, 0)
+
+
+for lost in ((), (1,), (3, 4)):
+    game = Pretend('I', well, lost)
+    game.move()
+    assert game.pieces == 1 and game.keys[-1] == 'Space' and game.keys.count('Space') == 1
+    assert (game.left, game.piece) == (9, upright)
+# A piece that never follows is not dropped, and neither is another one that took its place meanwhile.
+game = Pretend('I', well, range(1, 100))
+try:
+    game.move()
+    raise SystemExit('a piece in the wrong place was dropped')
+except play.Stop:
+    assert 'Space' not in game.keys
+game = Pretend('I', well, swap='O')
+game.move()
+assert 'Space' not in game.keys and game.pieces == 0
 
 print('Twetris player passed')
