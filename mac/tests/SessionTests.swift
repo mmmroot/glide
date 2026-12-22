@@ -2115,7 +2115,7 @@ func frameChecks() {
     }
 
     // Something of another document over a control is a cover, also when its node has a number of the control's own.
-    for other in ["F2", "", nil] as [Any?] {
+    for other in ["F2", "", 7, nil] as [Any?] {
         for command in ["click h2 1", "click h1 1"] {
             let (browser, inner, _, session) = framed()
             if command == "click h2 1" { inner.frameID = other } else { browser.frameID = other }

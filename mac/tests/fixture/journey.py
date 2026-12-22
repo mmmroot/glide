@@ -192,8 +192,11 @@ def frames(tab):
     at = shot()
     sent(at(60, 120), r'click field at 60,120 scrolled \d+')
     refuse(at(200, 120), 'OBSCURED')
+    must(f'click {tab} {control(must(f"observe {tab}")[0], "Add one")}')
     must(f'key {tab} Home')
     time.sleep(1)
+    if listed(must(f'observe {tab}')[0], r'rolled (\d+)') != ('0',):
+        sys.exit('frame: the page did not scroll back')
     must(f'click {inner} {control(listing, "Fill board")}')
     refuse(f'picture {tab}', 'PROTECTED_FIELD')
     must(f'close {inner}')
