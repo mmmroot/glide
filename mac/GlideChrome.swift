@@ -201,7 +201,9 @@ private final class Socket: Wire {
         settings.connectionProxyDictionary = [:]
         settings.timeoutIntervalForRequest = 900
         task = URLSession(configuration: settings).webSocketTask(with: url)
-        task.maximumMessageSize = 32 << 20
+        // A picture may be 16 MiB, 22 MB as text; a longer answer is refused whole, and only one past this limit
+        // costs the connection.
+        task.maximumMessageSize = 64 << 20
         task.resume()
         listen()
     }
@@ -298,6 +300,7 @@ private func runSession(kept: Kept?, inbox: Inbox, stop: Stop) throws {
     defer { socket.stop() }
     // A stop that comes while Chrome still waits for the owner's Allow ends that wait.
     stop.cancels { socket.stop() }
+    let pictures = Pictures(parent: home + "/Library/Application Support")
     let desk = Desk(
         identity: {
             try briefly {
@@ -328,7 +331,9 @@ private func runSession(kept: Kept?, inbox: Inbox, stop: Stop) throws {
             }) ?? false
         },
         now: { ProcessInfo.processInfo.systemUptime },
-        pause: { Thread.sleep(forTimeInterval: $0) })
+        pause: { Thread.sleep(forTimeInterval: $0) },
+        keep: { try pictures.save($0) },
+        drop: { pictures.remove($0) })
     let session = Session(link: Link(socket), desk: desk, chrome: identity, debugPort: endpoint.port)
     do { try session.ready(within: 120) } catch {
         if stop.isRequested { return }
