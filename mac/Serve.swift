@@ -280,6 +280,8 @@ final class Kept: @unchecked Sendable {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Outcome.place }
         prepared(fd)
+        // An `accept` after a `poll` must come back when the client is gone again, to see a stop.
+        unblocked(fd)
         var address = socketAddress(path)
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
@@ -295,10 +297,13 @@ final class Kept: @unchecked Sendable {
             end()
             throw Outcome.place
         }
+        let mine = (device: info.st_dev, inode: info.st_ino)
         state.lock()
-        entry = (info.st_dev, info.st_ino)
+        entry = mine
         state.unlock()
-        guard chmod(path, 0o600) == 0, lstat(path, &info) == 0, info.st_mode & 0o7777 == 0o600,
+        // `chmod` goes by name: afterwards the name must still be the same socket, now 0600.
+        guard chmod(path, 0o600) == 0, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner,
+              info.st_dev == mine.device, info.st_ino == mine.inode, info.st_mode & 0o7777 == 0o600,
               Darwin.listen(fd, 8) == 0 else {
             end()
             throw Outcome.place
