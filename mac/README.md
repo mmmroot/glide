@@ -212,3 +212,48 @@ echo 'quit' | build/glide-chrome send                        # when the work is 
 - Before every command the session checks that the Chrome it validated at the start is still running, at the same path and with the same signature. Starting a session needs exactly one running Chrome; another process with Chrome's bundle id that appears later does not end the session, a restarted or replaced Chrome does (`CHROME_UNAVAILABLE`). So does a closed debugging connection: from the moment it is noticed nothing more is sent, also not to close or release tabs, and the command ends `CHROME_UNAVAILABLE`. When the check between two commands finds this, or closes a window, the session waits for one more command and reports it there.
 - Speed, measured on the loopback fixture with Chrome 159 (`mac/tests/fixture/journey.py` measures it again; 22 December 2026, on a busy machine): a click or text entry answers in 25 to 50 ms, a key press in 10 to 25 ms, reading a page in 8 to 20 ms.
 - Eight handles (tabs and frames), 15 seconds per command, and `session` ends after ten minutes without a command (`serve` does not). If the process is killed outright (SIGKILL, or SIGHUP when its terminal closes), tabs it opened stay open and a `serve` leaves its socket behind; the next `serve` replaces it, and `send` answers `NO_SESSION` meanwhile. Its pictures stay too, until the first picture of a later session removes them.
+
+## iOS apps, in a simulator
+
+`glide-ios` reads and operates the app in front on an iOS simulator, from text. No window has to be open: the Simulator application is not needed, nothing on the Mac comes to the front, and the Mac's keyboard, mouse, clipboard and Accessibility are not used. It has no app-specific code. It works with simulators only, not with an iPhone.
+
+```sh
+swiftc -swift-version 5 -target arm64-apple-macosx14.0 mac/Policy.swift mac/Session.swift mac/Serve.swift mac/Phone.swift mac/GlideIOS.swift -o build/glide-ios
+xcrun simctl create Glide-test "iPhone 18 Pro"      # prints the simulator's identifier
+xcrun simctl boot <identifier>
+build/glide-ios devices                             # identifier, state, system, name
+printf 'open com.apple.Preferences\nfind general\n' | build/glide-ios <identifier>
+```
+
+The simulator is always named by its identifier; Glide never picks one and never boots, erases or shuts one down. Use one that is yours: another program's simulator may be in the middle of a test. Commands come from standard input, one per line. The first that fails ends the run (exit 2), because what follows was meant for the screen it would have led to. Nothing stays running between runs, and only one runs on a simulator at a time (`ALREADY_RUNNING`).
+
+| Command | What it does |
+|---|---|
+| `observe` | Lists the screen: controls, headings and texts, each with a name of five characters. `observe 401` goes on from line 401. |
+| `find some words` | Only the lines that hold all these words, or `NOT_FOUND`. |
+| `tap k3m9x` | Touches that control. |
+| `type k3m9x some text` | Replaces the content of that text field. |
+| `key Enter` | Enter, Escape, Backspace, Tab or Space. |
+| `scroll down` | Also `up`, `left`, `right`: moves on by up to half a screen. `scroll down k3m9x` does it over that control. |
+| `home` | The Home button. |
+| `open com.apple.Preferences` | Starts an app, or opens an address such as `https://…` or an app's own scheme. |
+| `picture` | Stores a picture of a screen that tells nothing, one pixel per point: `PICTURE <width> <height> <path>` (one per simulator, in Glide's private folder, replaced by the next). Otherwise `READ_INSTEAD`; `picture anyway` takes it all the same. |
+| `point 200 300` | Touches that point of the screen, which is also a pixel of the picture. |
+
+Everything that acts waits until the screen is quiet and tells what came of it: `- …` and `+ …` lines, or `NEW APP` or `NEW SCREEN` and the whole listing, or `NO_CHANGES`. `STILL_CHANGING` means it did not rest within 6 s. So one step needs no look before or after it:
+
+```
+find gift               [k3m9x] switch "Gift wrap" off
+tap k3m9x               - [k3m9x] switch "Gift wrap" off
+                        + [k3m9x] switch "Gift wrap" on
+```
+
+- **Names.** A name follows from what a control is (its process, role, label and identifier; for look-alikes also their place), so it stays the same from one run to the next and when the control moves. A control that is gone or was renamed is `STALE`, never another control.
+- **Only what is there is touched.** The screen is read again right before each step. `OFF_SCREEN`: scroll first. `OBSCURED`: something else is at that spot, or a part of another process, such as the content of a home-screen widget; `point` touches a spot whatever is there.
+- **What an app does not tell itself**, a web page in it, a share sheet, another app's sheet or a system prompt, is found by asking what is at the points left over. That takes about a second for a page. `PARTLY` means the answers came so slowly that not every point was asked. Parts of less than about 13 by 26 points can be missed.
+- **A list tells about what the screen shows.** Scroll for more.
+- **Text** is checked after typing: `TEXT_DIFFERS` when the field does not hold exactly it (it may format what it gets, send itself off when it is full, or have lost the focus). A protected field is typed into key by key, each one confirmed by the number of dots before the next is sent, so that a password does not go on in another field; it needs plain ASCII and a US keyboard layout in the simulator, and neither its content nor what was typed is ever told. Use test accounts only.
+- The on-screen keyboard is one line, `keyboard`. The status bar is left out.
+- Not covered: a device that shows two screens at once (`AMBIGUOUS`), pinching and other gestures of two fingers, a long touch, dragging.
+
+It uses interfaces of Xcode and macOS that are private to Apple (CoreSimulator, AccessibilityPlatformTranslation and the simulator's own touch service), as Xcode's tools do, and was tried with Xcode 27.3 and iOS 27.0. How they are called follows [idb](https://github.com/facebook/idb) by Meta, under the MIT licence. After an update of Xcode it may answer `SIMULATOR_UNAVAILABLE`, `INCOMPLETE` or nothing useful.

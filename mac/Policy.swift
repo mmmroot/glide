@@ -35,6 +35,10 @@ enum Outcome: String, Error {
     case protectedStore = "PROTECTED_STORE"
     case scriptFailed = "SCRIPT_FAILED"
     case readInstead = "READ_INSTEAD"
+    case notBooted = "NOT_BOOTED"
+    case offScreen = "OFF_SCREEN"
+    case differs = "TEXT_DIFFERS"
+    case noSimulators = "SIMULATOR_UNAVAILABLE"
 }
 
 // One grammar for every route: a public HTTPS page with no query, fragment, port or userinfo.
