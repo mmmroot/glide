@@ -1187,11 +1187,11 @@ func textChecks() {
         _ = session.run("observe h1")
         var start = seat.clock
         expect(session.run("changes h1") == ["NO_CHANGES", "DONE 4 OK"] && (2...2.2).contains(seat.clock - start))
-        // It is there at once: two equal readings are enough.
+        // It is there at once: the page only has to stay the same for a moment.
         browser.nodes = page([one, ax("6", "checkbox", "Three", backend: 9, props: ["checked": "false"]), ax("5", "StaticText", "Count 1")])
         start = seat.clock
         expect(session.run("changes h1") == ["- [2] button \"Two\"", "- text \"Count 0\"", "+ [3] checkbox \"Three\" unchecked", "+ text \"Count 1\"", "DONE 5 OK"])
-        expect(seat.clock - start < 0.15)
+        expect((0.25...0.35).contains(seat.clock - start))
         // A state is a change of the same control; order alone is not one; the same text twice counts twice.
         browser.nodes = page([ax("5", "StaticText", "Count 1"), ax("7", "StaticText", "Count 1"), ax("6", "checkbox", "Three", backend: 9, props: ["checked": "true"]), one])
         expect(session.run("changes h1") == ["- [3] checkbox \"Three\" unchecked", "+ text \"Count 1\"", "+ [3] checkbox \"Three\" checked", "DONE 6 OK"])
@@ -1203,7 +1203,7 @@ func textChecks() {
             if step == 6 { browser.nodes = page([two]) }
         }
         expect(session.run("changes h1") == ["- text \"Count 1\"", "- text \"Count 1\"", "- [3] checkbox \"Three\" checked", "- [1] button \"One\"",
-                                             "+ [2] button \"Two\"", "DONE 7 OK"] && step == 7)
+                                             "+ [2] button \"Two\"", "DONE 7 OK"] && step == 9)
         // A page that never rests: five seconds, what differs then, and no number for what only passed by.
         seat.paused = { step += 1; browser.nodes = page([two, ax("8", "button", "Tick \(step)", backend: 20)]) }
         start = seat.clock
@@ -1214,8 +1214,8 @@ func textChecks() {
         // Another document, after a moment in which there is nothing to read.
         step = 0
         browser.nodes = []
-        seat.paused = { step += 1; browser.nodes = step < 3 ? page([], root: 60) : page([one], root: 60) }
-        expect(session.run("changes h1") == ["NEW PAGE", "[5] button \"One\"", "DONE 10 OK"] && step == 4)
+        seat.paused = { step += 1; browser.nodes = step < 5 ? page([], root: 60) : page([one], root: 60) }
+        expect(session.run("changes h1") == ["NEW PAGE", "[5] button \"One\"", "DONE 10 OK"] && step == 8)
         // While a page is loading a reading can fail: it is tried again, for five seconds.
         step = 0
         browser.fail = ["Accessibility.getFullAXTree"]
@@ -1236,6 +1236,27 @@ func textChecks() {
         expect(session.run("changes h1 1") == ["DONE 15 INVALID_REQUEST"] && session.run("changes h2") == ["DONE 16 INVALID_REQUEST"])
         expect(browser.count("Input.") == 0 && browser.count("Runtime.") == 0)
     }
+    // The focus moves with every click, long before the page answers. It is told, but not taken for the answer.
+    do {
+        let (browser, seat, session) = shows([one, two])
+        _ = session.run("observe h1")
+        let focused = ax("2", "button", "One", backend: 7, props: ["focused": true])
+        browser.nodes = page([focused, two])
+        seat.paused = { if seat.clock >= 0.7 { browser.nodes = page([focused, two, ax("5", "StaticText", "It came")]) } }
+        expect(session.run("changes h1") == ["- [1] button \"One\"", "+ [1] button \"One\" focused", "+ text \"It came\"", "DONE 3 OK"] && (0.9...1.1).contains(seat.clock))
+        seat.paused = nil
+        browser.nodes = page([one, two, ax("5", "StaticText", "It came")])
+        let start = seat.clock
+        expect(session.run("changes h1") == ["- [1] button \"One\" focused", "+ [1] button \"One\"", "DONE 4 OK"] && (2...2.2).contains(seat.clock - start))
+        // A text that ends in the word is a text.
+        browser.nodes = page([one, two, ax("5", "StaticText", "It came focused")])
+        let then = seat.clock
+        expect(session.run("changes h1").contains("+ text \"It came focused\"") && seat.clock - then < 0.4)
+        // Another document with the same words is new at once.
+        browser.nodes = page([one, two, ax("5", "StaticText", "It came focused")], root: 70)
+        let last = seat.clock
+        expect(session.run("changes h1").first == "NEW PAGE" && seat.clock - last < 0.4)
+    }
     // Every reading has its own proof: nothing is read of another site, also when the tab leaves between two readings.
     do {
         let (browser, seat, session) = shows([one])
@@ -1254,9 +1275,9 @@ func textChecks() {
         var reads = 0
         second.hooks["Accessibility.getFullAXTree"] = { browser, _ in
             reads += 1
-            if reads == 2 { browser.pages["T1"] = ("https://other.example/", nil) }
+            if reads == 4 { browser.pages["T1"] = ("https://other.example/", nil) }
         }
-        expect(other.run("changes h1") == ["DONE 3 LEFT_SITE"] && quiet.clock < 0.2)
+        expect(other.run("changes h1") == ["DONE 3 LEFT_SITE"] && reads == 4 && quiet.clock < 0.4)
         second.pages["T1"] = nil
         expect(other.run("changes h1") == ["DONE 4 TAB_GONE"])
     }
@@ -1316,6 +1337,31 @@ func textChecks() {
         let start = browser.sent.count
         expect(session.run("picture h1") == ["DONE 21 LEFT_SITE"] && session.run("picture h1 anyway") == ["DONE 22 LEFT_SITE"])
         expect(browser.names(from: start).allSatisfy { $0 == "Target.getTargets" } && seat.kept.count == 5)
+    }
+    // A canvas without a name is in no tree: it is found in the document, wherever it sits, when it takes up room.
+    for (place, wide, high, drawn) in [("children", 32.0, 32.0, true), ("shadowRoots", 300, 300, true), ("contentDocument", 300, 300, true), ("children", 300, 31, false),
+                                       ("children", 31, 300, false), ("children", 0, 0, false)] {
+        let (browser, seat, session) = plain()
+        browser.nodes.removeAll { $0["nodeId"] as? String == "90" }
+        var body = element("BODY", 60), top = element("#document", 1)
+        body[place] = place == "contentDocument" ? element("#document", 61, children: [element("canvas", 62)]) as Any : [element("canvas", 62)]
+        top["children"] = [body]
+        browser.dom[1] = top
+        browser.quads = [[10, 10, 10 + wide, 10, 10 + wide, 10 + high, 10, 10 + high]]
+        let start = browser.sent.count
+        expect(session.run("picture h1").last == (drawn ? "DONE 3 OK" : "DONE 3 READ_INSTEAD") && seat.kept.count == (drawn ? 1 : 0))
+        let asked = browser.sent[start...].filter { $0.method == "DOM.describeNode" && $0.params["depth"] as? Int == -1 }
+        expect(asked.map { $0.params["backendNodeId"] as? Int } == [1] && asked[0].params["pierce"] as? Bool == true)
+        expect(browser.sent[start...].filter { $0.method == "DOM.getContentQuads" }.map { $0.params["backendNodeId"] as? Int } == [62])
+    }
+    // It is asked only when nothing drawn is listed; without an answer there is no picture, and no wrong advice.
+    do {
+        let (browser, seat, session) = plain()
+        browser.nodes.removeAll { $0["value"] != nil }  // (A field with a value is asked about first.)
+        browser.fail = ["DOM.describeNode"]
+        expect(session.run("picture h1 anyway").last == "DONE 3 OK" && session.run("picture h1").last == "DONE 4 OK")
+        browser.nodes.removeAll { $0["nodeId"] as? String == "90" }
+        expect(session.run("picture h1") == ["DONE 5 INCOMPLETE"] && seat.kept.count == 2)
     }
     // What a taken frame draws counts for the picture of its tab, and a frame has none of its own.
     do {

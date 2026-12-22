@@ -30,7 +30,8 @@ restless.onclick = () => { if (timer) { clearInterval(timer); timer = 0; } else 
 rows.onclick = e => { told.textContent = 'pressed ' + e.target.textContent; };
 const parts = {canvas: '<canvas aria-label="Board" width="40" height="40"></canvas>', video: '<video controls width="80" height="60"></video>',
                svg: '<svg role="img" aria-label="Chart" width="40" height="40"><rect width="9" height="9"/></svg>',
-               hidden: '<canvas aria-hidden="true" width="40" height="40"></canvas>', plain: '<canvas width="40" height="40"></canvas>'};
+               hidden: '<canvas aria-hidden="true" width="40" height="40"></canvas>', plain: '<canvas width="40" height="40"></canvas>',
+               gone: '<canvas width="40" height="40" style="display:none"></canvas>', dot: '<canvas width="8" height="8"></canvas>'};
 addEventListener('hashchange', () => { drawn.innerHTML = parts[location.hash.slice(1)] || ''; });
 </script>
 </body>

@@ -856,19 +856,25 @@ final class Session {
         line.element.map { "[\(handle.numbers[$0] ?? 0)] " + line.text } ?? line.text
     }
 
-    // What went and what came since the latest reading, once the page is quiet: two readings 0.1 s apart that are the
-    // same. An operator's next look costs seconds, so nothing new is waited for (2 s), and so is a page that goes on
-    // changing (5 s). The proof before every reading is also the window check still owed for the step before.
+    // What went and what came since the latest reading, once the page has been the same for 0.25 s. An operator's next
+    // look costs seconds, so something new is waited for (2 s), and so is a page that goes on changing (5 s). That the
+    // focus moved is told but is nothing new: every click does that, long before the page answers it. The proof before
+    // every reading is also the window check still owed for the step before.
     private func changes(_ token: String) throws -> [String] {
         let (id, handle) = try held(token), begun = desk.now()
         guard let old = handle.reading else { throw Outcome.stale }
-        var now: Reading?, quiet = false
+        func words(_ reading: Reading) -> [String] {
+            reading.lines.map { $0.text.hasSuffix(" focused") ? String($0.text.dropLast(8)) : $0.text }
+        }
+        var now: Reading?, since = begun, quiet = false
         while !quiet, now == nil || desk.now() - begun < 5 {
             if now != nil { desk.pause(0.1) }
             do {
                 let next = try look(handle)
-                quiet = next == now && !next.lines.isEmpty && (next != old || desk.now() - begun >= 2)
+                if next != now { since = desk.now() }
                 now = next
+                let new = next.root != old.root || words(next) != words(old)
+                quiet = desk.now() - since >= 0.25 && !next.lines.isEmpty && (new || desk.now() - begun >= 2)
             } catch Outcome.incomplete where !link.closed && desk.now() - begun < 5 {
                 // A page that is just being loaded cannot be read for a moment.
                 desk.pause(0.1)
@@ -917,7 +923,7 @@ final class Session {
         func look(_ part: Handle) throws -> (Sight, Int, [Double])? {
             let nodes = try tree(part)
             try unprotected(nodes, part)
-            drawn = drawn || nodes.contains(where: draws)
+            if !drawn { drawn = try nodes.contains(where: draws) || drawsUnnamed(nodes, part) }
             do {
                 let sight = try sight(part), corner = part.tab == nil ? nil : try place(part, sight, in: handle)
                 return root(nodes).map { (sight, $0, corner.map { [$0.left, $0.top] } ?? []) }
@@ -953,6 +959,28 @@ final class Session {
             for (id, handle) in handles where handle.view?.path == oldest { handles[id]?.view = nil }
         }
         return "PICTURE \(size.width) \(size.height) \(path)"
+    }
+
+    // A drawing without a name (most games) is in no tree at all. It is looked for in the document itself and counts
+    // when it takes up room on the page, be it only 32 by 32 pixels.
+    private func drawsUnnamed(_ nodes: [Fields], _ part: Handle) throws -> Bool {
+        guard let top = root(nodes) else { return false }
+        guard let page = try link.call(.describe, ["backendNodeId": top, "depth": -1, "pierce": true], on: part.channel,
+                                       until: deadline)["node"] as? Fields else { throw Outcome.incomplete }
+        var queue = [page], found = [Int]()
+        while let node = queue.popLast() {
+            if ["CANVAS", "VIDEO", "EMBED", "OBJECT"].contains((node["nodeName"] as? String ?? "").uppercased()),
+               let backend = node["backendNodeId"] as? Int { found.append(backend) }
+            queue += (node["children"] as? [Fields] ?? []) + (node["shadowRoots"] as? [Fields] ?? [])
+            if let inner = node["contentDocument"] as? Fields { queue.append(inner) }
+        }
+        return found.prefix(50).contains { backend in
+            let quads = (try? link.call(.quads, ["backendNodeId": backend], on: part.channel, until: deadline))?["quads"] as? [[Double]] ?? []
+            return quads.contains { quad in
+                let across = stride(from: 0, to: quad.count, by: 2).map { quad[$0] }, down = stride(from: 1, to: quad.count, by: 2).map { quad[$0] }
+                return (across.max() ?? 0) - (across.min() ?? 0) >= 32 && (down.max() ?? 0) - (down.min() ?? 0) >= 32
+            }
+        }
     }
 
     // Refuses a page or frame that holds a value in a password, one-time-code or card field.

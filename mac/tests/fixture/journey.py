@@ -290,7 +290,7 @@ def texts():
         lines, ms = must(f'changes {tab}')
         took.append(ms)
         came = [re.sub(r'\[\d+\] ', '', line) for line in lines[:-1] if not line.endswith(' focused')]
-        if [line for line in want if line not in came] or exact and len(came) > len(want) + 2:
+        if [line for line in want if line not in came] or exact and len(came) > len(want) + 3:  # (what the step before left, and its focus)
             sys.exit(f'text: after {name}: {came}')
         return ms
 
@@ -310,13 +310,13 @@ def texts():
     if lines[0] != 'NO_CHANGES':
         sys.exit(f'text: a page at rest: {lines[:3]}')
     seen = {}
-    for part in ('none', 'svg', 'hidden', 'canvas', 'plain', 'video'):
+    for part in ('none', 'svg', 'gone', 'dot', 'hidden', 'canvas', 'plain', 'video'):
         # (The page itself puts the part in; `script` only changes the page's address after the #.)
         must(f'script {tab} (location.hash = "{part}", 1)')
         time.sleep(0.2)
         named = [line for line in must(f'changes {tab}')[0] if line.startswith('+ drawn') or line.startswith('+ image')]
         seen[part] = (named, run(f'picture {tab}')[0][-1].split(' ')[-1])
-    for part, want in {'none': 'READ_INSTEAD', 'svg': 'READ_INSTEAD', 'hidden': 'READ_INSTEAD', 'canvas': 'OK', 'plain': 'OK', 'video': 'OK'}.items():
+    for part, want in {'none': 'READ_INSTEAD', 'svg': 'READ_INSTEAD', 'gone': 'READ_INSTEAD', 'dot': 'READ_INSTEAD', 'hidden': 'OK', 'canvas': 'OK', 'plain': 'OK', 'video': 'OK'}.items():
         if seen[part][1] != want:
             sys.exit(f'text: picture with {part}: {seen}')
     must(f'click {tab} {control(must(f"find {tab} Same tab link")[0], "Same tab link")}')
