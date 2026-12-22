@@ -221,12 +221,18 @@ private final class Socket: Wire {
     func send(_ text: String, until deadline: TimeInterval) throws {
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { throw Outcome.incomplete }
-        let sent = DispatchSemaphore(value: 0)
-        var failed = true
-        task.send(.string(text)) { failed = $0 != nil; sent.signal() }
-        guard sent.wait(timeout: .now() + remaining) == .success else { throw Outcome.incomplete }
-        // A send that fails means the connection is gone, whether or not the reading side has heard of it yet.
-        guard !failed else { throw Outcome.identity }
+        let sent = DispatchSemaphore(value: 0), result = Asked<Bool>()
+        task.send(.string(text)) { error in
+            result.lock.lock()
+            result.value = error != nil
+            result.lock.unlock()
+            sent.signal()
+        }
+        let completed = sent.wait(timeout: .now() + remaining) == .success
+        result.lock.lock()
+        let failed = result.value ?? false
+        result.lock.unlock()
+        if let outcome = sendOutcome(completed: completed, failed: failed) { throw outcome }
     }
 
     func receive(until deadline: TimeInterval) throws -> String {
@@ -313,10 +319,10 @@ private func runSession() throws {
             if line == nil { return }
         }
     }
-    // Between commands the loop wakes only while a window check is owed; a window found then is reported with the
+    // Between commands the loop wakes only while a window check is owed; what it finds then is reported with the
     // next command, so the loop goes on while that report waits.
     var idleDeadline = ProcessInfo.processInfo.systemUptime + 600
-    while !session.over || session.verdict,
+    while !session.over || session.owed,
           let wait = nextWait(now: ProcessInfo.processInfo.systemUptime, watchEnd: session.watchEnd, idleDeadline: idleDeadline) {
         guard waiting.wait(timeout: .now() + wait) == .success else {
             session.tick()
