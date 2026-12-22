@@ -290,6 +290,9 @@ final class Session {
     private var issued = 0
     private var commands = 0
     private var deadline: TimeInterval = 0
+    // What the window check compares against: the app in front and the tabs that existed when the command began.
+    private var before: pid_t?
+    private var known = Set<String>()
     private(set) var over = false
 
     init(link: Link, desk: Desk, chrome: ProcessIdentity, debugPort: Int) {
@@ -370,8 +373,8 @@ final class Session {
         case ("key", 3):
             let (_, handle) = try held(fields[1])
             guard let key = keys[fields[2]] else { throw Outcome.arguments }
-            _ = try prove(handle)
-            try guarded(handle) { try self.press(key, handle) }
+            try begin(handle)
+            try send(handle) { try self.press(key, handle) }
             return ["PRESSED"]
         case ("close", 2):
             let (id, handle) = try held(fields[1])
@@ -494,10 +497,12 @@ final class Session {
 
     private func click(_ token: String, _ index: String) throws -> [String] {
         let (_, handle) = try held(token)
-        _ = try prove(handle)
+        try begin(handle)
         // Scrolling runs page script, so it comes first: nothing that is checked below can change before the click.
         let backend = try chosen(handle, index).backend
-        let scrolled = Result { try link.call(.scroll, ["backendNodeId": backend], on: handle.channel, until: deadline) }
+        let scrolled = try scripted(handle) {
+            try self.link.call(.scroll, ["backendNodeId": backend], on: handle.channel, until: self.deadline)
+        }
         let (element, node, nodes) = try locate(handle, index)
         _ = try scrolled.get()
         // A new tab or window always brings Chrome to the front, so such a click is never sent.
@@ -546,7 +551,7 @@ final class Session {
         guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
               within.inside.contains(top) else { throw Outcome.obscured }
         guard !within.opens.contains(top) else { throw Outcome.opensTab }
-        try guarded(handle) {
+        try send(handle) {
             for (kind, button, count) in [("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 1)] {
                 _ = try self.link.call(.mouse, ["type": kind, "x": x, "y": y, "button": button, "clickCount": count],
                                        on: handle.channel, until: self.deadline)
@@ -558,19 +563,20 @@ final class Session {
     private func type(_ token: String, _ index: String, _ value: String) throws -> [String] {
         let (_, handle) = try held(token)
         guard value.utf8.count <= 2000 else { throw Outcome.arguments }
-        _ = try prove(handle)
+        try begin(handle)
         let (element, node, _) = try locate(handle, index)
         guard editable.contains(element.role), !flag(node, "disabled"), !flag(node, "readonly") else { throw Outcome.notEditable }
         guard !protected(try describe(element.backend, handle).attributes) else { throw Outcome.protectedField }
-        try guarded(handle, prepare: {
-            _ = try self.link.call(.focus, ["backendNodeId": element.backend], on: handle.channel, until: self.deadline)
-            // Focusing runs page script: text goes only to the same editable, unprotected field, with focus really on it.
-            guard let now = try self.tree(handle).first(where: {
-                      $0["backendDOMNodeId"] as? Int == element.backend && $0["ignored"] as? Bool != true }),
-                  text(now, "role") == element.role, flag(now, "focused"), !flag(now, "disabled"), !flag(now, "readonly")
-            else { throw Outcome.notEditable }
-            guard !protected(try self.describe(element.backend, handle).attributes) else { throw Outcome.protectedField }
-        }) {
+        _ = try scripted(handle) {
+            try self.link.call(.focus, ["backendNodeId": element.backend], on: handle.channel, until: self.deadline)
+        }.get()
+        // Focusing ran page script: text goes only to the same editable, unprotected field, with focus really on it.
+        guard let now = try tree(handle).first(where: {
+                  $0["backendDOMNodeId"] as? Int == element.backend && $0["ignored"] as? Bool != true }),
+              text(now, "role") == element.role, flag(now, "focused"), !flag(now, "disabled"), !flag(now, "readonly")
+        else { throw Outcome.notEditable }
+        guard !protected(try describe(element.backend, handle).attributes) else { throw Outcome.protectedField }
+        try send(handle) {
             var all: Fields = ["type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65,
                                "modifiers": 4, "commands": ["selectAll"]]
             _ = try self.link.call(.key, all, on: handle.channel, until: self.deadline)
@@ -592,20 +598,24 @@ final class Session {
         _ = try link.call(.key, up, on: handle.channel, until: deadline)
     }
 
-    // Input goes out only after a fresh proof, and a page that opens a window ends the session.
-    private func guarded(_ handle: Handle, prepare: () throws -> Void = {}, _ input: () throws -> Void) throws {
-        let before = desk.front()
-        var known = Set(try prove(handle).map(\.id))
-        func watch(_ current: [Tab]) throws {
-            let fresh = current.filter { !known.contains($0.id) }
-            guard !fresh.isEmpty else { return }
-            let mine = fresh.filter { $0.opener == handle.target }
-            let forward = desk.front() == chrome.pid && before != chrome.pid
-            known.formUnion(fresh.map(\.id))
-            guard !mine.isEmpty || forward else { return }
+    // The guard around everything that runs page script. A command that sends input begins by proving the tab and
+    // noting which tabs exist and which app is in front.
+    private func begin(_ handle: Handle) throws {
+        before = desk.front()
+        known = Set(try prove(handle).map(\.id))
+    }
+
+    // Reads the tabs again. A window the held tab opened is closed, focus is handed back and the session ends.
+    // With `proving`, the tab must also still be on the origin the operator named.
+    private func settle(_ handle: Handle, proving: Bool) throws {
+        let current = try tabs()
+        let fresh = current.filter { !known.contains($0.id) }
+        let mine = fresh.filter { $0.opener == handle.target }
+        let forward = !fresh.isEmpty && desk.front() == chrome.pid && before != chrome.pid
+        known.formUnion(fresh.map(\.id))
+        if !mine.isEmpty || forward {
             var note = "FOCUS NOT_ATTRIBUTED"
             if !mine.isEmpty {
-                deadline = max(deadline, desk.now() + 2)
                 for tab in mine { _ = try? link.call(.shut, ["targetId": tab.id], until: deadline) }
                 note = "POPUP_CLOSED"
                 if forward, let before { note = desk.activate(before) ? "FOCUS RESTORED" : "FOCUS NOT_RESTORED" }
@@ -614,20 +624,30 @@ final class Session {
             link.notes.append(note)
             throw Outcome.focusTaken
         }
-        do { try prepare() } catch {
-            // Preparing ran page script before it failed: a window it opened is still dealt with.
-            deadline = max(deadline, desk.now() + 2)
-            if (error as? Outcome) != .identity, let current = try? tabs() { try watch(current) }
-            throw error
-        }
-        // The window check and the proof are repeated as the last exchange before the input.
-        let current = try tabs()
-        try watch(current)
-        try check(handle, current)
-        try input()
+        if proving { try check(handle, current) }
+    }
+
+    // One exchange that runs page script before the input (scrolling, focusing). Whether or not it succeeds, the
+    // window check and the proof follow at once, before anything else is read or sent.
+    private func scripted<T>(_ handle: Handle, _ exchange: () throws -> T) throws -> Result<T, Error> {
+        let result = Result { try exchange() }
+        if case .failure(let error) = result, (error as? Outcome) == .identity { throw error }
+        // The check must not be lost because the exchange used up the command's time.
+        deadline = max(deadline, desk.now() + 2)
+        try settle(handle, proving: true)
+        return result
+    }
+
+    // The input itself: the check and the proof are the last exchange before it, and the window check follows it.
+    private func send(_ handle: Handle, _ input: () throws -> Void) throws {
+        try settle(handle, proving: true)
+        let sent = Result { try input() }
+        if case .failure(let error) = sent, (error as? Outcome) == .identity { throw error }
+        deadline = max(deadline, desk.now() + 2)
         for _ in 0..<8 {
             desk.pause(0.05)
-            try watch(try tabs())
+            try settle(handle, proving: false)
         }
+        try sent.get()
     }
 }

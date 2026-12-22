@@ -255,7 +255,8 @@ private func runSession() throws {
         front: {
             // The workspace learns of app switches through the main run loop, which nothing else here services.
             // Measured: without this line the answer never changes for the life of the process.
-            for _ in 0..<64 where CFRunLoopRunInMode(.defaultMode, 0, true) != .handledSource { break }
+            let stop = ProcessInfo.processInfo.systemUptime + 0.02
+            while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource, ProcessInfo.processInfo.systemUptime < stop {}
             return NSWorkspace.shared.frontmostApplication?.processIdentifier
         },
         activate: { NSRunningApplication(processIdentifier: $0)?.activate() ?? false },
