@@ -1271,7 +1271,7 @@ func textChecks() {
         browser.nodes = page([one])
         begun = seat.clock
         seat.paused = { browser.fail = ["Accessibility.getFullAXTree"] }
-        expect(session.run("changes h1").suffix(2) == ["STILL_CHANGING", "DONE 10 OK"] && (5...5.2).contains(seat.clock - begun))
+        expect(session.run("changes h1") == ["- [2] button \"Two\"", "+ [1] button \"One\"", "STILL_CHANGING", "DONE 10 OK"] && (5...5.2).contains(seat.clock - begun))
         browser.fail = []
         seat.paused = nil
         // A text that ends in the word is a text.
