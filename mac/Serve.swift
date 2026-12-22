@@ -114,23 +114,29 @@ func handsBackTo(bundle: String?) -> Bool {
 // One look, by name, at the folder the socket lives in: `<parent>/Glide`, a real directory of this user that nobody
 // else can enter, inside a real directory of this user that nobody else can write to. Its identity, or nil.
 func keptFolderIdentity(parent: String, owner: uid_t = getuid()) -> (device: dev_t, inode: ino_t)? {
-    // A real directory (never a link) of this user whose mode bits under `mask` are exactly `bits`.
-    func own(_ path: String, mask: mode_t, bits: mode_t) -> stat? {
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, info.st_mode & mask == bits
-        else { return nil }
-        return info
-    }
-    let folder = parent + "/Glide"
-    // A socket address holds 103 bytes of path. A longer one is refused, never cut.
-    guard own(parent, mask: 0o022, bits: 0) != nil, let info = own(folder, mask: 0o7777, bits: 0o700),
-          (folder + "/serve.sock").utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { return nil }
+    guard keptParent(parent, owner: owner), let info = ownDirectory(parent + "/Glide", owner, mask: 0o7777, bits: 0o700)
+    else { return nil }
     return (info.st_dev, info.st_ino)
 }
 
-// The folder's path, when it passes that look. Only `serve` creates it.
+// A real directory (never a link) of this user whose mode bits under `mask` are exactly `bits`.
+private func ownDirectory(_ path: String, _ owner: uid_t, mask: mode_t, bits: mode_t) -> stat? {
+    var info = stat()
+    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, info.st_mode & mask == bits
+    else { return nil }
+    return info
+}
+
+// What must hold before anything is created: the parent is such a directory and nobody else can write to it, and
+// the socket's path fits a socket address (103 bytes; a longer one is refused, never cut).
+private func keptParent(_ parent: String, owner: uid_t) -> Bool {
+    ownDirectory(parent, owner, mask: 0o022, bits: 0) != nil
+        && (parent + "/Glide/serve.sock").utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+}
+
+// The folder's path, when it passes that look. Only `serve` creates it, and only inside a parent that passed.
 func keptFolder(parent: String, create: Bool, owner: uid_t = getuid()) throws -> String {
-    if create { mkdir(parent + "/Glide", 0o700) }
+    if create, keptParent(parent, owner: owner) { mkdir(parent + "/Glide", 0o700) }
     guard keptFolderIdentity(parent: parent, owner: owner) != nil else { throw Outcome.place }
     return parent + "/Glide"
 }
@@ -281,6 +287,11 @@ final class Kept: @unchecked Sendable {
             throw Outcome.place
         }
         home = (info.st_dev, info.st_ino)
+        // What was opened is what the name leads to: nothing is created in a folder reached some other way.
+        guard let named = keptFolderIdentity(parent: parent, owner: owner), named == (info.st_dev, info.st_ino) else {
+            close(pinned)
+            throw Outcome.place
+        }
         lockFile = openat(pinned, "serve.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lockFile >= 0, fstat(lockFile, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner else {
             if lockFile >= 0 { close(lockFile) }
@@ -338,8 +349,12 @@ final class Kept: @unchecked Sendable {
         listener = fd
         state.unlock()
         step("bound")
-        // Only an entry found in the pinned folder counts as the bound socket, and from here `end()` removes it.
-        guard let made = socketEntry(), made.st_mode & S_IFMT == S_IFSOCK, made.st_uid == owner else {
+        // An entry counts as the bound socket only if it is in the pinned folder while the name still leads there
+        // (otherwise the bind went somewhere else, and what is in the pinned folder is not ours). From here
+        // `end()` removes it. That it is the very socket of `fd` cannot be shown: macOS has no `bindat`, and a
+        // bound socket does not tell its entry. Only a program of the same user could put another one there in
+        // between, and such a program can remove or change these entries itself.
+        guard folderHolds(), let made = socketEntry(), made.st_mode & S_IFMT == S_IFSOCK, made.st_uid == owner else {
             end()
             throw Outcome.place
         }
