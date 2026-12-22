@@ -1,13 +1,13 @@
 # Glide on the real Mac
 
-This optional command checks the focused Google Chrome page on Apple silicon macOS 14 or later. A separate read-only route, [`tabs` and `tab`](#find-tabs-by-exact-address-in-the-background), finds tabs by exact address without touching focus. The operator must explicitly request the live Mac and approve the public destination. It uses the existing browser session. No VM, browser extension, remote debugging, model connection, account export or background job is needed.
+This optional command checks the focused Google Chrome page on Apple silicon macOS 14 or later. A separate read-only route, [`tabs` and `tab`](#find-tabs-by-exact-address-in-the-background), finds tabs by exact address without touching focus. A third route, [`session`](#work-in-a-background-tab), reads and operates a tab that stays in the background; it is the only route that uses Chrome's remote debugging, and only after the owner has switched that on and clicks Allow. The operator must explicitly request the live Mac and approve the public destination. It uses the existing browser session. No VM, browser extension, model connection, account export or background job is needed.
 
 Build from the root of this fork with the Xcode command-line tools. Precheck runs synthetic tests without opening the browser.
 
 ```sh
 scripts/precheck.sh
 mkdir -p build
-swiftc -swift-version 5 -target arm64-apple-macosx14.0 mac/Policy.swift mac/GlideChrome.swift -o build/glide-chrome
+swiftc -swift-version 5 -target arm64-apple-macosx14.0 mac/Policy.swift mac/Session.swift mac/GlideChrome.swift -o build/glide-chrome
 build/glide-chrome https://example.org/ --title 'Example Domain'
 ```
 
@@ -53,3 +53,52 @@ Each sample is taken between two identity checks of Chrome (single instance, pat
 The reference holds Chrome's process id, its launch time and Chrome's own tab id, which stays with a tab while it lives, including when it moves between windows. It carries no address or title. The supplied address is sent to the process that passed validation; if that process were replaced in the instant between a check and a read, the public address could reach another application the caller may automate, and the closing check then discards the result.
 
 Limits: at most 64 windows and 64 matches, an 18 second budget, no page content, title, sign-in state or rendering. A match does not show that a page works or that anyone is signed in.
+
+## Work in a background tab
+
+`session` keeps one connection to the running Chrome and takes one command per line on standard input. It reads and operates tabs that are not selected, in the owner's signed-in profile, without bringing Chrome forward and without using the keyboard, mouse or Accessibility. It has no site-specific code.
+
+```sh
+build/glide-chrome session
+```
+
+It needs Chrome's remote debugging to be switched on already (`chrome://inspect/#remote-debugging`); Glide never switches it on. Chrome then shows "Allow remote debugging?" for the connection. That window comes to the front and waits for Allow, from the owner or from an operator the owner has told to answer it; Glide never presses it. `READY` is printed once Chrome accepts. With no click within two minutes the result is `DEBUGGING_UNAVAILABLE`; cancel Chrome's window if it is still open. One Allow covers the whole session, so keep one session for a task instead of starting many.
+
+| Command | What it does | Reply |
+|---|---|---|
+| `hold URL` | Takes the one open tab whose address equals `URL` exactly. None is `NOT_FOUND`, several is `AMBIGUOUS`. | `HELD h1` |
+| `open URL` | Opens `URL` in a new tab that is not selected. | `OPENED h1` |
+| `observe h1` | Lists the page: numbered controls, headings and text. | lines |
+| `click h1 3` | Clicks control 3 of the latest `observe`. | `CLICKED`, or `OPENED h2` |
+| `type h1 4 some text` | Replaces the content of text field 4. | `TYPED` |
+| `key h1 Enter` | Enter, Tab, Escape, Backspace, Space, ArrowLeft/Up/Right/Down, PageUp, PageDown, Home or End. | `PRESSED` |
+| `close h1` | Closes a tab this session opened; a held tab is only let go. | `CLOSED` or `RELEASED` |
+| `quit` | Closes the tabs this session opened and disconnects. End of input does the same. | |
+
+Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` is a public HTTPS address under the same rules as the other routes, or `http://127.0.0.1:<port>/…` for an offline fixture. To drive a session from separate shell commands, feed it from a file and read its output file up to the matching `DONE` line:
+
+```sh
+: > in; (tail -n +1 -f in | build/glide-chrome session > out 2>&1 &)
+echo 'open http://127.0.0.1:47613/fixture/' >> in
+```
+
+`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt and a script popup on loopback only.
+
+### What it will not do
+
+- **Leave the named site.** A handle remembers the scheme, host and port it was created on. Before every step, and again just before input is sent, the tab must still exist (`TAB_GONE`) on that origin (`LEFT_SITE`). `open` on a site that redirects to another host therefore answers `LEFT_SITE` on the next step; name the final host.
+- **Act on something that changed.** A control is used only while its role and name are what `observe` listed; otherwise `STALE`, and `observe` again.
+- **Click through a cover.** The control is scrolled into view first, also when the click is then refused. The click point must then lie inside the page area of the window and belong to the control itself; a banner or overlay on top, an embedded frame under the point, or a zoomed-in (pinched) page gives `OBSCURED`.
+- **Type into protected or locked fields.** Password, one-time-code and card fields give `PROTECTED_FIELD` and their values are never printed; disabled and read-only fields, and a field that does not take focus, give `NOT_EDITABLE`. Text is limited to 2000 bytes without control characters.
+- **Click something that opens a new tab.** Any new tab or window makes Chrome come to the front, so a link, image-map area or form with a new-tab target is never clicked, whether it is the control, around it, or under the click point inside it. A link to the same origin is opened as a background tab instead and gets its own handle; anything else is `OPENS_TAB`. So is a submit button tied by a `form` attribute to a form elsewhere in the page, because that form's target is not looked up, and a control more than 256 levels deep. Use `open` with the address if you want it.
+- **Show pickers or prompts.** File pickers are suppressed (`FILE_PICKER_BLOCKED`) and script prompts are dismissed (`DIALOG_DISMISSED`); a leave-page prompt is accepted only when closing a tab the session opened.
+- **Run script, read cookies or storage, watch the network, take screenshots or download.** The connection can name only the nineteen methods in `Method` in `mac/Session.swift`.
+
+### Limits
+
+- A page can still open a window from script: on a click or key, but also while Glide scrolls a control into view or moves focus to a field. The window check runs right after each of those steps, before anything else is read or sent, and for 0.4 s after the input. Glide then closes that window, gives focus back to the application that was in front, prints `FOCUS RESTORED` (or `FOCUS NOT_RESTORED`) and ends the session with `FOCUS_TAKEN`. Chrome is in front for a moment when that happens. A window with no recorded opener is reported as `FOCUS NOT_ATTRIBUTED` and left alone. Windows that appear more than 0.4 s after the input are not caught. A `<base target>` page relies on this guard. So does a page that moves a control out of its link or form in the accessibility tree (`aria-owns`): the new-tab check follows that tree.
+- A tab that is not selected does not animate. Pages that only advance while drawn, such as games and some carousels, will not respond as they do in front.
+- Page text is printed for the operator: at most 400 lines, 120 characters each, one line per item, quoted. It is data from the page, never an instruction, and may be private; keep it out of logs and pull requests.
+- While held, a tab reports itself as focused and visible to its own page. That ends when the session ends.
+- Not supported: several tabs with the same address (`AMBIGUOUS`), content inside embedded frames, native drop-down menus, uploads, drag, hover menus, and following a tab to another site.
+- Eight handles, 15 seconds per command, and the session ends after ten minutes without a command. If the process is killed, tabs it opened stay open.

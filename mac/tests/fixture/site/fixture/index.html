@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Glide fixture</title></head>
+<body>
+<h1>Glide fixture</h1>
+<button id="add" type="button">Add one</button>
+<p role="status" aria-label="Count" id="count">0</p>
+<p role="status" aria-label="Trusted" id="trusted"></p>
+<label>Note <input id="note" type="text" value="old text"></label>
+<p role="status" aria-label="Echo" id="echo"></p>
+<p role="status" aria-label="Keys" id="keys"></p>
+<label>Secret <input id="secret" type="password" value="not for printing"></label>
+<p><a href="../more/">Same tab link</a></p>
+<p><a href="../more/" target="_blank">New tab link</a></p>
+<div role="button" tabindex="0" style="display:inline-block"><a href="../more/" target="_blank">Wrapped link</a></div>
+<button id="pop" type="button">Script popup</button>
+<button id="ask" type="button">Ask</button>
+<p role="status" aria-label="Asked" id="asked">0</p>
+<p><input type="file" aria-label="Upload"></p>
+<div id="cover" style="position:relative;width:200px;height:40px">
+  <button id="under" type="button" style="position:absolute;inset:0">Covered</button>
+  <div style="position:absolute;inset:0;background:#ddd"></div>
+</div>
+<div style="height:3000px"></div>
+<button id="far" type="button">Far button</button>
+<p role="status" aria-label="Far" id="farcount">0</p>
+<div style="position:relative;width:200px;height:40px">
+  <button type="button" style="position:absolute;inset:0">Far covered</button>
+  <div style="position:absolute;inset:0;background:#ddd"></div>
+</div>
+<script>
+let n = 0, a = 0, f = 0;
+add.addEventListener('click', e => { count.textContent = ++n; trusted.textContent = String(e.isTrusted); });
+note.addEventListener('input', () => { echo.textContent = note.value; });
+addEventListener('keydown', e => { if (e.key.length > 1) keys.textContent += e.key + ' '; });
+pop.addEventListener('click', () => { window.open('../more/'); });
+ask.addEventListener('click', () => { confirm('Proceed?'); asked.textContent = ++a; });
+far.addEventListener('click', () => { farcount.textContent = ++f; });
+</script>
+</body>
+</html>

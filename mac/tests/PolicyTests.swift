@@ -2,13 +2,13 @@ import ApplicationServices
 import Foundation
 import Security
 
-func rejects(_ expected: Outcome, _ test: () throws -> Void) {
-    do { try test(); fatalError("accepted invalid evidence") }
-    catch let reason as Outcome { precondition(reason == expected) }
-    catch { fatalError("unexpected error") }
+func rejects(_ expected: Outcome, file: StaticString = #fileID, line: UInt = #line, _ test: () throws -> Void) {
+    do { try test(); fatalError("accepted invalid evidence, \(file):\(line)") }
+    catch let reason as Outcome { precondition(reason == expected, "\(file):\(line)") }
+    catch { fatalError("unexpected error, \(file):\(line)") }
 }
 
-func expect(_ holds: Bool) { precondition(holds) }
+func expect(_ holds: Bool, file: StaticString = #fileID, line: UInt = #line) { precondition(holds, "\(file):\(line)") }
 
 // A scripted Chrome for the tabs sequence. `change` runs once, just before closure call number `at`.
 final class World {
@@ -401,6 +401,7 @@ enum Tests {
             precondition(!pinned.accepts(other, sameInstance: true, terminated: false))
         }
         try tabChecks()
+        try sessionChecks()
         print("Glide Chrome policy passed")
     }
 }
