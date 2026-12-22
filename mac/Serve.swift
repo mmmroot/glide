@@ -274,7 +274,8 @@ final class Kept: @unchecked Sendable {
 
     // Takes the lock, which the kernel releases when the process ends however it ends. A `serve` does this before
     // it connects to Chrome, so a second one makes Chrome ask nothing.
-    init(parent: String, owner: uid_t = getuid()) throws {
+    // (`step` is called once the folder is open; tests change the folder there.)
+    init(parent: String, owner: uid_t = getuid(), step: () -> Void = {}) throws {
         folder = try keptFolder(parent: parent, create: true, owner: owner)
         self.parent = parent
         self.owner = owner
@@ -287,6 +288,7 @@ final class Kept: @unchecked Sendable {
             throw Outcome.place
         }
         home = (info.st_dev, info.st_ino)
+        step()
         // What was opened is what the name leads to: nothing is created in a folder reached some other way.
         guard let named = keptFolderIdentity(parent: parent, owner: owner), named == (info.st_dev, info.st_ino) else {
             close(pinned)

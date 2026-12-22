@@ -380,6 +380,10 @@ func folderChecks() throws {
         rejects(.place) { _ = try keptFolder(parent: open, create: true) }
         rejects(.place) { _ = try keptFolder(parent: open, create: true, owner: getuid() + 1) }
         expect(mode(empty + "/Glide") == nil && mode(open + "/Glide") == nil)
+        // Nor in a sound directory of somebody else.
+        rejects(.place) { _ = try keptFolder(parent: empty, create: true, owner: getuid() + 1) }
+        rejects(.place) { _ = try Kept(parent: empty, owner: getuid() + 1) }
+        expect(mode(empty + "/Glide") == nil)
     }
     // A path too long for a socket address is refused, not cut.
     do {
@@ -434,8 +438,8 @@ func socketChecks() throws {
         }
     }
     // The same at every later moment of making the socket: before the bind, after it, and after the mode is set.
-    // What was bound is removed again from the folder it was bound in, and a socket in the folder that took its
-    // name is not touched.
+    // A socket in the folder that took the name is not touched; what the old folder holds is removed only once it
+    // was taken for the bound socket (after the mode is set).
     // "bound+": as "bound", and another socket has taken the place of the bound one in the old folder.
     for moment in ["bind", "bound", "bound+", "mode"] {
         let parent = shortFolder(), folder = parent + "/Glide"
@@ -491,6 +495,19 @@ func socketChecks() throws {
         rejects(.place) { try kept.listen { if $0 == "mode" { expect(chmod(path, 0o660) == 0) } } }
         expect(inode(path) == nil)
         kept.end()
+    }
+    // A folder that lost its name between being opened and the lock gets no lock file, and neither does the one
+    // that took the name.
+    do {
+        let parent = shortFolder(), folder = parent + "/Glide"
+        defer { try? files.removeItem(atPath: parent) }
+        rejects(.place) {
+            _ = try Kept(parent: parent) { expect(rename(folder, folder + ".old") == 0 && mkdir(folder, 0o700) == 0) }
+        }
+        expect(mode(folder + "/serve.lock") == nil && mode(folder + ".old/serve.lock") == nil)
+        // Nothing is held: the folder that has the name now can be served.
+        let next = try Kept(parent: parent)
+        next.end()
     }
     // The folder's identity comes from one look.
     do {
