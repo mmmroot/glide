@@ -128,15 +128,18 @@ if 'picture' in modes:
     if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
         sys.exit(f'picture with a filled one-time-code field: {refused[-1]}')
     run(f'close {canvas}')
-    for filled in ('secret', 'card'):
-        tab = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/{filled}/')[0][0]).group(0)
+    # A page with a link and no field gives a picture; pages with a filled password or card field do not.
+    for other in ('more', 'secret', 'card'):
+        tab = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/{other}/')[0][0]).group(0)
         for _ in range(40):
             if len(must(f'observe {tab}')[0]) > 2:
                 break
             time.sleep(0.05)
-        refused = run(f'picture {tab}')[0]
-        if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
-            sys.exit(f'picture of the {filled} page: {refused[-1]}')
+        answer = run(f'picture {tab}')[0]
+        if other == 'more' and answer[-1].endswith(' OK'):
+            pictures.append(re.fullmatch(r'PICTURE \d+ \d+ (/.+\.png)', answer[0]).group(1))
+        elif answer[-1].split(' ')[-1] != 'PROTECTED_FIELD' or other == 'more':
+            sys.exit(f'picture of the {other} page: {answer[-1]}')
         run(f'close {tab}')
     pictured = f'pictures (ms, size, bytes): {took}; refused with a filled code, password and card field; frontmost application {"unchanged" if front() == before else "CHANGED"}'
 handle = re.search(r'h\d+', must(f'open {page}')[0][0]).group(0)
@@ -156,6 +159,11 @@ for step in range(20):
 times['observe'].append(must(f'observe {handle}')[1])
 listing = must(f'observe {handle}')[0]
 counted = next((text for text in listing if 'Count' in text or '"10"' in text), '')
+if 'picture' in modes:
+    # This page has a filled password field beside its ordinary ones.
+    refused = run(f'picture {handle}')[0]
+    if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
+        sys.exit(f'picture of the fixture page: {refused[-1]}')
 verdict = ''
 if 'popup' in modes:
     before = front()
