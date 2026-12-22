@@ -21,6 +21,9 @@ enum Outcome: String, Error {
     case moved = "TABS_CHANGED"
     case gone = "TAB_GONE"
     case debugging = "DEBUGGING_UNAVAILABLE"
+    case running = "ALREADY_RUNNING"
+    case noSession = "NO_SESSION"
+    case place = "UNSAFE_FOLDER"
     case leftSite = "LEFT_SITE"
     case stale = "STALE"
     case obscured = "OBSCURED"
@@ -151,12 +154,15 @@ enum Command {
     case tab(TabRef, URL)
     case observe(Request)
     case session
+    case serve
+    case send
 
     init(_ args: [String]) throws {
         switch args.first {
-        case "session":
+        case "session", "serve", "send":
+            // `send` takes its command from standard input: arguments are visible to every local process.
             guard args.count == 1 else { throw Outcome.arguments }
-            self = .session
+            self = args[0] == "session" ? .session : args[0] == "serve" ? .serve : .send
         case "tabs":
             guard args.count == 2 else { throw Outcome.arguments }
             self = .tabs(try publicAddress(args[1]))
@@ -171,7 +177,7 @@ enum Command {
         switch self {
         case let .tabs(url), let .tab(_, url): return url
         case let .observe(request): return request.url
-        case .session: return nil
+        case .session, .serve, .send: return nil
         }
     }
 }

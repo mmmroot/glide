@@ -56,7 +56,8 @@ func sessionAddress(_ raw: String, debugPort: Int) throws -> Origin {
 // check is still owed.
 func nextWait(now: TimeInterval, watchEnd: TimeInterval?, idleDeadline: TimeInterval) -> TimeInterval? {
     guard now < idleDeadline else { return nil }
-    guard let watchEnd else { return idleDeadline - now }
+    // Without a watch the loop still wakes every four minutes, to see whether Chrome is there (a kept session).
+    guard let watchEnd else { return min(240, idleDeadline - now) }
     return min(max(0.01, min(0.05, watchEnd - now)), idleDeadline - now)
 }
 
@@ -410,7 +411,10 @@ final class Session {
                 reply = []
                 let reason = (error as? Outcome) ?? .incomplete
                 // A closed connection or another Chrome cannot be recovered from inside this session.
-                if reason == .identity { over = true }
+                if reason == .identity {
+                    over = true
+                    lost = true
+                }
                 outcome = reason.rawValue
             }
             // A step may take a closed connection for something milder; the session is over all the same.
@@ -430,6 +434,9 @@ final class Session {
     // Chrome or connection that is gone. The session loop goes on for the one command that reports it.
     private(set) var owed = false
 
+    // The session ended because Chrome or the connection to it is gone.
+    private(set) var lost = false
+
     // The session loop calls this when it wakes with nothing to read while a window check is still owed.
     func tick() {
         guard !over, !watched.isEmpty else { return }
@@ -441,31 +448,41 @@ final class Session {
 
     // Chrome is no longer the validated one: nothing more is sent to it.
     private func abandon() {
+        finish()
+        lost = true
+    }
+
+    private func finish() {
         handles = [:]
         watched = [:]
         over = true
     }
 
-    // Releases every tab. A closed connection ends it at once: nothing more is sent and the caller hears of it.
+    // Releases every tab, but nothing is sent into a Chrome that is no longer the validated one, and a closed
+    // connection ends it at once: the caller hears of both.
     func shutdown() throws {
         deadline = desk.now() + 5
         defer {
             link.leaving = nil
-            abandon()
+            finish()
         }
-        for handle in handles.values {
-            link.leaving = handle.owned ? handle.channel : nil
-            do {
-                _ = handle.owned ? try link.call(.shut, ["targetId": handle.target], until: deadline)
-                                 : try link.call(.detach, ["sessionId": handle.channel], until: deadline)
-            } catch Outcome.identity { throw Outcome.identity } catch {}
+        do {
+            guard (try? desk.identity()) == chrome else { throw Outcome.identity }
+            for handle in handles.values {
+                link.leaving = handle.owned ? handle.channel : nil
+                do {
+                    _ = handle.owned ? try link.call(.shut, ["targetId": handle.target], until: deadline)
+                                     : try link.call(.detach, ["sessionId": handle.channel], until: deadline)
+                } catch Outcome.identity { throw Outcome.identity } catch {}
+            }
+        } catch {
+            lost = true
+            throw error
         }
     }
 
     private func step(_ line: String) throws -> [String] {
-        guard line.utf8.count <= 4096, line.unicodeScalars.allSatisfy({
-            ![.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
-        }) else { throw Outcome.arguments }
+        guard commandLine(line) else { throw Outcome.arguments }
         let fields = line.components(separatedBy: " ")
         switch (fields[0], fields.count) {
         case ("quit", 1):

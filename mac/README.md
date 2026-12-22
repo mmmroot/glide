@@ -7,7 +7,7 @@ Build from the root of this fork with the Xcode command-line tools. Precheck run
 ```sh
 scripts/precheck.sh
 mkdir -p build
-swiftc -swift-version 5 -target arm64-apple-macosx14.0 mac/Policy.swift mac/Session.swift mac/GlideChrome.swift -o build/glide-chrome
+swiftc -swift-version 5 -target arm64-apple-macosx14.0 mac/Policy.swift mac/Session.swift mac/Serve.swift mac/GlideChrome.swift -o build/glide-chrome
 build/glide-chrome https://example.org/ --title 'Example Domain'
 ```
 
@@ -75,14 +75,29 @@ It needs Chrome's remote debugging to be switched on already (`chrome://inspect/
 | `close h1` | Closes a tab this session opened; a held tab is only let go. | `CLOSED` or `RELEASED` |
 | `quit` | Closes the tabs this session opened and disconnects. End of input does the same. | |
 
-Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` is a public HTTPS address under the same rules as the other routes, or `http://127.0.0.1:<port>/…` for an offline fixture. To drive a session from separate shell commands, feed it from a file and read its output file up to the matching `DONE` line:
-
-```sh
-: > in; (tail -n +1 -f in | build/glide-chrome session > out 2>&1 &)
-echo 'open http://127.0.0.1:47613/fixture/' >> in
-```
+Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` is a public HTTPS address under the same rules as the other routes, or `http://127.0.0.1:<port>/…` for an offline fixture. To drive a session from separate shell commands, or with the screen locked, use a kept session (below).
 
 `mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt, a script popup and a popup that opens 0.2 s after the click, on loopback only.
+
+### Kept session: separate commands, and a locked screen
+
+Chrome's "Allow remote debugging?" window cannot be answered while the screen is locked, so a session cannot start then. A session that is already connected keeps working. `serve` is such a session, kept open; `send` hands it one command and prints the reply.
+
+```sh
+build/glide-chrome serve &                                   # while unlocked; READY after Allow in Chrome
+echo 'open http://127.0.0.1:47613/fixture/' | build/glide-chrome send
+echo 'observe h1' | build/glide-chrome send
+echo 'quit' | build/glide-chrome send                        # when the work is done
+```
+
+- **What it exposes.** While `serve` runs, any program running as the owner can have Glide open or take any public HTTPS page, or any `http://127.0.0.1:<port>/` page, in the owner's signed-in Chrome, read its text and click and type there, also while the screen is locked and nobody is watching, with no further prompt from Chrome. End it with `quit` when the work is done.
+- `serve` takes the same commands and gives the same replies as `session`, under the same rules. It is started by hand, never by Glide, and never restarts by itself. One Allow in Chrome covers it until it ends.
+- `send` reads one command line from standard input (at most 4096 bytes; never from its arguments, which other programs can see) and prints the reply. It exits 0 only when the reply ends `DONE <n> OK`. `NO_SESSION`: no `serve` is running. `INCOMPLETE`: the reply did not arrive whole within 40 seconds; the command may or may not have run, so `observe` before going on. `INVALID_REQUEST`: not one command line.
+- Only one `serve` runs at a time for a user. A second one answers `ALREADY_RUNNING` before it asks Chrome anything, so no window appears. `UNSAFE_FOLDER`: the folder below is not a real folder of this user with mode 0700, or something that is not `serve`'s own socket is in the socket's place; nothing is changed or removed.
+- The commands travel over a socket only this user can open: `~/Library/Application Support/Glide/serve.sock` (mode 0600, in a folder of mode 0700 that `serve` creates; `send` creates nothing). Each side checks that the other runs as the same user. Commands and replies are never written to disk. These checks refuse other users, leftovers and mistakes. They are not a defence against another program running as the owner: it can command the session anyway, and it can remove or change the folder, the lock and the socket itself.
+- It ends on `quit`, on SIGTERM or SIGINT (tabs it opened are closed, held tabs released, the socket removed), when Chrome quits or the debugging connection closes (noticed within four minutes at most; nothing more is sent to Chrome), and after seven days at the latest, the longest one connection lives. There is no idle limit; `close` the tabs you no longer need.
+- A window that a held tab opens between two commands is closed at once as in `session`. The session is then over, but `serve` stays for up to ten minutes so that the next `send`, whatever it is, collects `FOCUS_TAKEN` and its note; until then a new `serve` answers `ALREADY_RUNNING`.
+- With the screen locked there is no application to hand focus back to: the login window and the screen saver are never activated. A window a tab opens is still closed, and the note is `POPUP_CLOSED`.
 
 ### What it will not do
 
@@ -103,4 +118,4 @@ echo 'open http://127.0.0.1:47613/fixture/' >> in
 - Not supported: several tabs with the same address (`AMBIGUOUS`), content inside embedded frames, native drop-down menus, uploads, drag, hover menus, and following a tab to another site.
 - Before every command the session checks that the Chrome it validated at the start is still running, at the same path and with the same signature. Starting a session needs exactly one running Chrome; another process with Chrome's bundle id that appears later does not end the session, a restarted or replaced Chrome does (`CHROME_UNAVAILABLE`). So does a closed debugging connection: from the moment it is noticed nothing more is sent, also not to close or release tabs, and the command ends `CHROME_UNAVAILABLE`. When the check between two commands finds this, or closes a window, the session waits for one more command and reports it there.
 - Speed, measured on the loopback fixture with Chrome 159 (`mac/tests/fixture/journey.py` measures it again; 22 December 2026, on a busy machine): a click or text entry answers in 25 to 50 ms, a key press in 10 to 25 ms, reading a page in 8 to 20 ms.
-- Eight handles, 15 seconds per command, and the session ends after ten minutes without a command. If the process is killed, tabs it opened stay open.
+- Eight handles, 15 seconds per command, and `session` ends after ten minutes without a command (`serve` does not). If the process is killed outright (SIGKILL, or SIGHUP when its terminal closes), tabs it opened stay open and a `serve` leaves its socket behind; the next `serve` replaces it, and `send` answers `NO_SESSION` meanwhile.
