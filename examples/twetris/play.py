@@ -46,12 +46,14 @@ def area(size, pixel):
     def edge(x, y, step):
         """The last place of the game going up or down; lines of up to five pixels do not end it."""
         last = y
-        while 0 <= y < size[1] and abs(y - last) < 6:
+        while 0 <= y < size[1] and abs(y - last) <= 6:
             if game(x, y):
                 last = y
             y += step
         return last
     row, widest, begin = size[1] - 30, (0, 0), None
+    if row < 0:
+        return None
     for x in range(size[0] + 1):
         if x < size[0] and game(x, row):
             begin = x if begin is None else begin
@@ -70,10 +72,13 @@ def scaled(place, at):
 
 
 def alike(one, other):
-    """How well two rows of numbers follow each other: 1 is the same but for brightness and contrast."""
+    """How well two rows of colours follow each other: 1 is the same. 0 if one is much brighter or paler, as under a
+    dialog that dims the game. Measured: the right writing differs by at most 5 in brightness and 3 % in contrast."""
     middle, centre = sum(one) / len(one), sum(other) / len(other)
-    spread = sum((a - middle) ** 2 for a in one) * sum((b - centre) ** 2 for b in other)
-    return sum((a - middle) * (b - centre) for a, b in zip(one, other)) / spread ** .5 if spread else 0
+    spread, wide = sum((a - middle) ** 2 for a in one), sum((b - centre) ** 2 for b in other)
+    if not spread or not .8 < (wide / spread) ** .5 < 1.25 or abs(middle - centre) > 15:
+        return 0
+    return sum((a - middle) * (b - centre) for a, b in zip(one, other)) / (spread * wide) ** .5
 
 
 def read(pixel):
@@ -260,6 +265,8 @@ class Game:
             if self.shows(picture, HEADER):
                 def pixel(at):
                     x, y = scaled(self.place, at)
+                    if not (0 <= x < picture.size[0] and 0 <= y < picture.size[1]):
+                        raise Stop('the board does not fit into the picture')
                     return picture.getpixel((int(x), int(y)))
                 board = read(pixel)
                 parts = split(board) if board else None
