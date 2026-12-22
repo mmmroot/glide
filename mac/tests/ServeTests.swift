@@ -420,6 +420,67 @@ func socketChecks() throws {
             for name in ["", ".old", ".real"] { try? files.removeItem(atPath: folder + name) }
         }
     }
+    // The same at every later moment of making the socket: before the bind, after it, and after the mode is set.
+    // What was bound is removed again from the folder it was bound in, and a socket in the folder that took its
+    // name is not touched.
+    for moment in ["bind", "bound", "mode"] {
+        let parent = shortFolder(), folder = parent + "/Glide"
+        defer { try? files.removeItem(atPath: parent) }
+        let kept = try Kept(parent: parent)
+        var other: ino_t?
+        rejects(.place) {
+            try kept.listen { step in
+                guard step == moment else { return }
+                expect((inode(folder + "/serve.sock") != nil) == (moment != "bind"))
+                expect(rename(folder, folder + ".old") == 0 && mkdir(folder, 0o700) == 0)
+                // (Before the bind the new folder stays empty: nothing may be bound into it.)
+                if moment != "bind" { other = leftSocket(folder + "/serve.sock") }
+            }
+        }
+        expect((other != nil) == (moment != "bind") && inode(folder + "/serve.sock") == other && inode(folder + ".old/serve.sock") == nil)
+        kept.end()
+        expect(inode(folder + "/serve.sock") == other && inode(folder + ".old/serve.sock") == nil)
+        // The lock went with it: the folder that has the name now can be served.
+        let next = try Kept(parent: parent)
+        try next.listen()
+        next.end()
+    }
+    // An entry that takes the socket's place while it is made is refused and left alone.
+    for moment in ["bound", "mode"] {
+        let parent = shortFolder(), path = parent + "/Glide/serve.sock"
+        defer { try? files.removeItem(atPath: parent) }
+        let kept = try Kept(parent: parent)
+        rejects(.place) {
+            try kept.listen { step in
+                guard step == moment else { return }
+                expect(unlink(path) == 0)
+                if moment == "bound" { expect(files.createFile(atPath: path, contents: nil)) }
+                else { expect(leftSocket(path) != nil && chmod(path, 0o600) == 0) }
+            }
+        }
+        let there = inode(path)
+        expect(there != nil)
+        kept.end()
+        expect(inode(path) == there)
+    }
+    // A socket whose mode was changed while it was made is not served; it is the bound one, so it is removed.
+    do {
+        let parent = shortFolder(), path = parent + "/Glide/serve.sock"
+        defer { try? files.removeItem(atPath: parent) }
+        let kept = try Kept(parent: parent)
+        rejects(.place) { try kept.listen { if $0 == "mode" { expect(chmod(path, 0o660) == 0) } } }
+        expect(inode(path) == nil)
+        kept.end()
+    }
+    // The folder's identity comes from one look.
+    do {
+        let parent = shortFolder()
+        defer { try? files.removeItem(atPath: parent) }
+        expect(keptFolderIdentity(parent: parent) == nil && mkdir(parent + "/Glide", 0o700) == 0)
+        let found = keptFolderIdentity(parent: parent)
+        expect(found != nil && found?.inode == inode(parent + "/Glide"))
+        expect(keptFolderIdentity(parent: parent, owner: getuid() + 1) == nil)
+    }
     // A socket left behind is replaced; anything else in its place is refused and left as it is.
     do {
         let parent = shortFolder(), path = parent + "/Glide/serve.sock"

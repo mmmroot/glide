@@ -111,21 +111,28 @@ func handsBackTo(bundle: String?) -> Bool {
     bundle != "com.apple.loginwindow" && bundle != "com.apple.ScreenSaver.Engine"
 }
 
-// The folder the socket lives in: `<parent>/Glide`, a real directory of this user that nobody else can enter,
-// inside a real directory of this user that nobody else can write to. Only `serve` creates it.
-func keptFolder(parent: String, create: Bool, owner: uid_t = getuid()) throws -> String {
+// One look, by name, at the folder the socket lives in: `<parent>/Glide`, a real directory of this user that nobody
+// else can enter, inside a real directory of this user that nobody else can write to. Its identity, or nil.
+func keptFolderIdentity(parent: String, owner: uid_t = getuid()) -> (device: dev_t, inode: ino_t)? {
     // A real directory (never a link) of this user whose mode bits under `mask` are exactly `bits`.
-    func own(_ path: String, mask: mode_t, bits: mode_t) -> Bool {
+    func own(_ path: String, mask: mode_t, bits: mode_t) -> stat? {
         var info = stat()
-        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == owner && info.st_mode & mask == bits
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, info.st_mode & mask == bits
+        else { return nil }
+        return info
     }
-    guard own(parent, mask: 0o022, bits: 0) else { throw Outcome.place }
     let folder = parent + "/Glide"
-    if create { mkdir(folder, 0o700) }
-    guard own(folder, mask: 0o7777, bits: 0o700) else { throw Outcome.place }
     // A socket address holds 103 bytes of path. A longer one is refused, never cut.
-    guard (folder + "/serve.sock").utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { throw Outcome.place }
-    return folder
+    guard own(parent, mask: 0o022, bits: 0) != nil, let info = own(folder, mask: 0o7777, bits: 0o700),
+          (folder + "/serve.sock").utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { return nil }
+    return (info.st_dev, info.st_ino)
+}
+
+// The folder's path, when it passes that look. Only `serve` creates it.
+func keptFolder(parent: String, create: Bool, owner: uid_t = getuid()) throws -> String {
+    if create { mkdir(parent + "/Glide", 0o700) }
+    guard keptFolderIdentity(parent: parent, owner: owner) != nil else { throw Outcome.place }
+    return parent + "/Glide"
 }
 
 private func socketAddress(_ path: String) -> sockaddr_un {
@@ -243,6 +250,9 @@ func relay(_ line: String, to inbox: Inbox, within limit: TimeInterval = 35) -> 
 final class Kept: @unchecked Sendable {
     private let parent: String
     private let folder: String
+    // The folder itself, held open: what is done through this descriptor happens in the folder that was checked,
+    // whatever its name leads to later.
+    private let pinned: Int32
     private let home: (device: dev_t, inode: ino_t)
     private let owner: uid_t
     private let lockFile: Int32
@@ -260,38 +270,53 @@ final class Kept: @unchecked Sendable {
     // it connects to Chrome, so a second one makes Chrome ask nothing.
     init(parent: String, owner: uid_t = getuid()) throws {
         folder = try keptFolder(parent: parent, create: true, owner: owner)
-        var info = stat()
-        guard lstat(folder, &info) == 0 else { throw Outcome.place }
-        home = (info.st_dev, info.st_ino)
         self.parent = parent
         self.owner = owner
-        lockFile = open(folder + "/serve.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard lockFile >= 0 else { throw Outcome.place }
-        guard fstat(lockFile, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner else {
-            close(lockFile)
+        // The checks are made again on the opened folder, and its identity is taken from there.
+        pinned = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        var info = stat()
+        guard pinned >= 0, fstat(pinned, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner,
+              info.st_mode & 0o7777 == 0o700 else {
+            if pinned >= 0 { close(pinned) }
+            throw Outcome.place
+        }
+        home = (info.st_dev, info.st_ino)
+        lockFile = openat(pinned, "serve.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFile >= 0, fstat(lockFile, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner else {
+            if lockFile >= 0 { close(lockFile) }
+            close(pinned)
             throw Outcome.place
         }
         guard flock(lockFile, LOCK_EX | LOCK_NB) == 0 else {
             close(lockFile)
+            close(pinned)
             throw Outcome.running
         }
     }
 
-    // Binds the socket. A socket of this user left by an earlier `serve` is replaced, anything else is refused.
-    // No umask is needed: the folder lets nobody else in before the socket exists.
-    // The folder is still the one checked at the start, and still passes every check. Chrome's Allow window can
-    // stand for two minutes between the two.
+    // The name still leads to the pinned folder, and the folder still passes every check. Chrome's Allow window can
+    // stand for two minutes between the start and the socket.
+    // (One look by name gives the checks and the identity together; the identity it must have is the opened folder's.)
     private func folderHolds() -> Bool {
-        var info = stat()
-        return (try? keptFolder(parent: parent, create: false, owner: owner)) == folder && lstat(folder, &info) == 0
-            && info.st_dev == home.device && info.st_ino == home.inode
+        guard let named = keptFolderIdentity(parent: parent, owner: owner) else { return false }
+        return named == home
     }
 
-    func listen() throws {
-        guard folderHolds() else { throw Outcome.place }
+    // The socket's entry in the pinned folder, never through a link.
+    private func socketEntry() -> stat? {
         var info = stat()
-        if lstat(path, &info) == 0 {
-            guard info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner, unlink(path) == 0 else { throw Outcome.place }
+        return fstatat(pinned, "serve.sock", &info, AT_SYMLINK_NOFOLLOW) == 0 ? info : nil
+    }
+
+    // Binds the socket. A socket of this user left by an earlier `serve` is replaced, anything else is refused.
+    // No umask is needed: the folder lets nobody else in before the socket exists. Everything but the bind itself
+    // goes through the pinned folder; macOS has no `bindat`, so the name is checked right before and right after.
+    // (`step` is called before the bind, after it and after the mode is set; tests change the folder there.)
+    func listen(step: (String) -> Void = { _ in }) throws {
+        guard folderHolds() else { throw Outcome.place }
+        if let old = socketEntry() {
+            guard old.st_mode & S_IFMT == S_IFSOCK, old.st_uid == owner, unlinkat(pinned, "serve.sock", 0) == 0
+            else { throw Outcome.place }
         }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Outcome.place }
@@ -301,29 +326,35 @@ final class Kept: @unchecked Sendable {
             close(fd)
             throw Outcome.place
         }
+        step("bind")
         var address = socketAddress(path)
-        let bound = withUnsafePointer(to: &address) {
+        guard folderHolds(), withUnsafePointer(to: &address, {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard bound == 0 else {
+        }) == 0 else {
             close(fd)
             throw Outcome.place
         }
         state.lock()
         listener = fd
         state.unlock()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner else {
+        step("bound")
+        // Only an entry found in the pinned folder counts as the bound socket, and from here `end()` removes it.
+        guard let made = socketEntry(), made.st_mode & S_IFMT == S_IFSOCK, made.st_uid == owner else {
             end()
             throw Outcome.place
         }
-        let mine = (device: info.st_dev, inode: info.st_ino)
         state.lock()
-        entry = mine
+        entry = (made.st_dev, made.st_ino)
         state.unlock()
-        // The mode is set by name, never through a link: afterwards the name must still be the same socket, now
-        // 0600, in the same checked folder.
-        guard lchmod(path, 0o600) == 0, folderHolds(), lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner,
-              info.st_dev == mine.device, info.st_ino == mine.inode, info.st_mode & 0o7777 == 0o600,
+        guard fchmodat(pinned, "serve.sock", 0o600, AT_SYMLINK_NOFOLLOW) == 0 else {
+            end()
+            throw Outcome.place
+        }
+        step("mode")
+        // Nobody is served unless the name still leads to the pinned folder (otherwise the bind went somewhere
+        // else) and the entry there is still the same socket, now 0600.
+        guard folderHolds(), let now = socketEntry(), now.st_mode & S_IFMT == S_IFSOCK, now.st_uid == owner,
+              now.st_dev == made.st_dev, now.st_ino == made.st_ino, now.st_mode & 0o7777 == 0o600,
               Darwin.listen(fd, 8) == 0 else {
             end()
             throw Outcome.place
@@ -371,12 +402,13 @@ final class Kept: @unchecked Sendable {
         if again { return }
         // The accepting thread must be off the descriptor before it is closed and its number can be reused.
         if busy { _ = finished.wait(timeout: .now() + 1) }
-        var info = stat()
-        if let entry, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_dev == entry.device,
-           info.st_ino == entry.inode {
-            unlink(path)
+        // Through the pinned folder: the entry that is removed is in the folder that was checked.
+        if let entry, let now = socketEntry(), now.st_mode & S_IFMT == S_IFSOCK, now.st_dev == entry.device,
+           now.st_ino == entry.inode {
+            unlinkat(pinned, "serve.sock", 0)
         }
         if bound >= 0 { close(bound) }
+        close(pinned)
         close(lockFile)
     }
 }
