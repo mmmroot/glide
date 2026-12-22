@@ -321,6 +321,7 @@ private func runSession(kept: Kept?, inbox: Inbox, stop: Stop) throws {
                     try chrome.stillRunning()
                     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.pid else { return false }
                     guard let app = NSRunningApplication(processIdentifier: pid) else { throw Outcome.identity }
+                    guard handsBackTo(bundle: app.bundleIdentifier) else { return false }
                     return app.activate()
                 } }) else { throw Outcome.identity }
                 return try tried.get()
