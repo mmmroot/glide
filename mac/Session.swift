@@ -24,6 +24,7 @@ enum Method: String, CaseIterable {
     case capture = "Page.captureScreenshot"
     case owner = "DOM.getFrameOwner"
     case box = "DOM.getBoxModel"
+    case evaluate = "Runtime.evaluate"
 }
 
 typealias Fields = [String: Any]
@@ -288,10 +289,10 @@ private func opensTab(_ name: String, _ attributes: [String: String], control: B
 
 // Page-supplied text is data: one line, bounded, with nothing that could break the reply framing.
 func quoted(_ raw: String) -> String {
-    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.map {
+    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.prefix(120).map {
         [.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) ? " " : $0
     }))
-    return "\"" + String(clean.prefix(120)).replacingOccurrences(of: "\\", with: "\\\\")
+    return "\"" + clean.replacingOccurrences(of: "\\", with: "\\\\")
         .replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
 
@@ -363,6 +364,124 @@ func guarded(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> Bool {
         if try secret(backend) { return true }
     }
     return false
+}
+
+// Whether an expression names a place where a site keeps sign-ins, or holds an escape that could spell such a name.
+// It stops mistakes. It is no sandbox: whoever builds the name from pieces gets past it.
+func namesStore(_ expression: String) -> Bool {
+    let text = expression.lowercased()
+    return ["cookie", "localstorage", "sessionstorage", "indexeddb", "caches", "credentials", "\\u", "\\x"].contains(where: text.contains)
+}
+
+// Goes once through the runs of token characters in a text. `swap` gets a run, the run before it and what stands
+// between the two, and answers what is printed instead of the run, or nil. (Not a regular expression: on a very long
+// run the system's gives up without a word, and nothing would be replaced.)
+private func runs(_ text: String, with marks: String,
+                  _ swap: (ArraySlice<UInt8>, ArraySlice<UInt8>, ArraySlice<UInt8>) -> [UInt8]?) -> String {
+    let bytes = Array(text.utf8)
+    var part = [Bool](repeating: false, count: 256), clean = [UInt8](), at = 0, last = bytes[0..<0]
+    for byte in Array(48...57) + Array(65...90) + Array(97...122) + Array(marks.utf8) as [UInt8] { part[Int(byte)] = true }
+    while at < bytes.count {
+        let start = bytes[at...].firstIndex { part[Int($0)] } ?? bytes.count
+        let end = bytes[start...].firstIndex { !part[Int($0)] } ?? bytes.count
+        clean += bytes[at..<start]
+        if let other = swap(bytes[start..<end], last, bytes[at..<start]) { clean += other } else { clean += bytes[start..<end] }
+        last = bytes[start..<end]
+        at = end
+    }
+    return String(decoding: clean, as: UTF8.self)
+}
+
+// Text without what is shaped like a JSON Web Token or follows the word Bearer.
+func withoutTokens(_ text: String) -> String {
+    let word = Array("protected".utf8)
+    let rest = runs(text, with: "-_.") { run, _, _ in
+        let parts = run.split(separator: 46, omittingEmptySubsequences: false)
+        let first = parts.indices.dropLast(2).first {
+            parts[$0].count >= 10 && parts[$0 + 1].count >= 10 && String(decoding: parts[$0], as: UTF8.self).contains("eyJ")
+        }
+        return first.map { Array(run[..<parts[$0].startIndex]) + word }
+    }
+    return runs(rest, with: "-_.~+/=") { run, last, gap in
+        run.count >= 16 && String(decoding: last.suffix(6), as: UTF8.self).lowercased() == "bearer"
+            && gap.allSatisfy { [9, 10, 13, 32, 58].contains($0) } ? word : nil
+    }
+}
+
+// How many lists and objects a JSON text opens in each other. Asked before the text is parsed: the system's parser either
+// gives up on very deep text, and nothing in it would be looked at, or calls itself as deep as the page likes.
+private func levels(_ text: String) -> Int {
+    var open = 0, most = 0, quoted = false, escaped = false
+    for byte in text.utf8 {
+        if escaped { escaped = false } else if quoted, byte == 92 { escaped = true } else if byte == 34 { quoted.toggle() }
+        else if !quoted, byte == 91 || byte == 123 { open += 1; most = max(most, open) }
+        else if !quoted, byte == 93 || byte == 125 { open -= 1 }
+    }
+    return most
+}
+
+// A value from a page without what its own names say is a secret, also inside text that is itself JSON. `nesting` counts
+// lists and objects in each other, through such text too: a page must not decide how deep this calls itself.
+func withoutSecrets(_ value: Any, named name: String = "", secret: Bool = false, depth: Int = 0, nesting: Int = 0) -> Any {
+    if nesting >= 100, value is Fields || value is [Any] { return "protected" }
+    let key = name.lowercased().filter { !"_-. ".contains($0) }
+    let secret = secret || ["password", "passwd", "passphrase", "secret", "mnemonic", "seedphrase"].contains(where: key.contains)
+    if let fields = value as? Fields {
+        return fields.reduce(into: Fields()) {
+            $0[withoutTokens($1.key)] = withoutSecrets($1.value, named: $1.key, secret: secret, depth: depth, nesting: nesting + 1)
+        }
+    }
+    if let list = value as? [Any] { return list.map { withoutSecrets($0, secret: secret, depth: depth, nesting: nesting + 1) } }
+    guard let text = value as? String else {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return value }
+        return secret ? "protected" : depth == 0 ? short(number) : number
+    }
+    let token = ["token", "cookie", "sessionid", "sessionkey", "authorization", "apikey", "privatekey", "csrf", "xsrf", "jwt", "bearer"]
+        .contains(where: key.contains)
+    if !text.isEmpty, secret || token && text.count >= 16 { return "protected" }
+    if let first = text.first(where: { !$0.isWhitespace }), "{[".contains(first) {
+        guard nesting + levels(text) <= 100 else { return "protected" }
+        if let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+            guard depth < 4 else { return "protected" }
+            let clean = withoutSecrets(inner, depth: depth + 1, nesting: nesting)
+            if !(clean as AnyObject).isEqual(inner) { return json(clean).map { String(decoding: $0, as: UTF8.self) } ?? "protected" }
+        }
+    }
+    return withoutTokens(text)
+}
+
+// The same number, written as short as it can be: 0.1, where the system's JSON has 0.10000000000000001.
+private func short(_ number: NSNumber) -> NSNumber {
+    guard CFNumberIsFloatType(number), !(number is NSDecimalNumber), let decimal = Decimal(string: "\(number.doubleValue)"),
+          !decimal.isNaN else { return number }
+    let exact = NSDecimalNumber(decimal: decimal)
+    return Double(exact.stringValue) == number.doubleValue ? exact : number
+}
+
+private func json(_ value: Any) -> Data? {
+    try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes])
+}
+
+// What `read` and `script` print of the object Chrome answers with: one line of JSON, or one of the few values JSON
+// does not have. Nil for anything else and for more than 4 MiB.
+func shown(_ object: Fields) -> [String]? {
+    let line: String
+    if let odd = object["unserializableValue"] as? String {
+        guard odd.range(of: #"\A(NaN|-0|-?Infinity|-?[0-9]+n)\z"#, options: .regularExpression) != nil else { return nil }
+        line = odd
+    } else if let value = object["value"] {
+        guard let whole = json(value), whole.count <= 4 << 20, let clean = json(withoutSecrets(value)) else { return nil }
+        line = String(decoding: clean, as: UTF8.self)
+    } else {
+        guard object["type"] as? String == "undefined" else { return nil }
+        line = "undefined"
+    }
+    // Nothing a page says can break the line or hide in it. (Counted in scalars: one Character can hold any number.)
+    let scalars = line.unicodeScalars, start = scalars.prefix(20_000), plain = start.map {
+        [.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+            ? String($0).utf16.map { String(format: "\\u%04x", $0) }.joined() : String($0)
+    }.joined().unicodeScalars
+    return ["VALUE \(String(plain.prefix(20_000)))"] + (start.endIndex < scalars.endIndex || plain.count > 20_000 ? ["TRUNCATED"] : [])
 }
 
 // The pixel size of a PNG, read from its first chunk. Nil for anything that does not begin as a PNG must.
@@ -599,6 +718,8 @@ final class Session {
         case ("point", 4): return try point(fields[1], fields[2], fields[3])
         case ("click", 3): return try click(fields[1], fields[2])
         case ("type", 4...): return try type(fields[1], fields[2], fields.dropFirst(3).joined(separator: " "))
+        case ("read", 3...): return try evaluate(fields[1], fields.dropFirst(2).joined(separator: " "), acting: false)
+        case ("script", 3...): return try evaluate(fields[1], fields.dropFirst(2).joined(separator: " "), acting: true)
         case ("key", 3):
             let (_, handle) = try held(fields[1])
             guard let key = keys[fields[2]] else { throw Outcome.arguments }
@@ -655,12 +776,7 @@ final class Session {
         }
         func look(_ part: Handle) throws -> (Sight, Int, [Double])? {
             let nodes = try tree(part)
-            let hides = try guarded(nodes) { backend in
-                guard let node = try self.link.call(.describe, ["backendNodeId": backend], on: part.channel,
-                                                    until: self.deadline)["node"] as? Fields else { throw Outcome.incomplete }
-                return protected(attributes(node))
-            }
-            guard !hides else { throw Outcome.protectedField }
+            try unprotected(nodes, part)
             do {
                 let sight = try sight(part), corner = part.tab == nil ? nil : try place(part, sight, in: handle)
                 return root(nodes).map { (sight, $0, corner.map { [$0.left, $0.top] } ?? []) }
@@ -695,6 +811,61 @@ final class Session {
             for (id, handle) in handles where handle.view?.path == oldest { handles[id]?.view = nil }
         }
         return "PICTURE \(size.width) \(size.height) \(path)"
+    }
+
+    // Refuses a page or frame that holds a value in a password, one-time-code or card field.
+    private func unprotected(_ nodes: [Fields], _ part: Handle) throws {
+        let hides = try guarded(nodes) { backend in
+            guard let node = try self.link.call(.describe, ["backendNodeId": backend], on: part.channel,
+                                                until: self.deadline)["node"] as? Fields else { throw Outcome.incomplete }
+            return protected(attributes(node))
+        }
+        guard !hides else { throw Outcome.protectedField }
+    }
+
+    // One expression in the page or frame: `read` in the mode in which Chrome refuses whatever has an effect, `script`
+    // (`acting`) with all the page itself may do, under the window check of an input. Nothing the page answers is
+    // printed unless it is on its origin and shows no protected value, both before and after.
+    private func evaluate(_ token: String, _ expression: String, acting: Bool) throws -> [String] {
+        let (_, handle) = try held(token)
+        guard expression.contains(where: { !$0.isWhitespace }) else { throw Outcome.arguments }
+        guard !namesStore(expression) else { throw Outcome.protectedStore }
+        if acting { begin() }
+        func clear() throws {
+            _ = try prove(handle)
+            try unprotected(try tree(handle), handle)
+        }
+        try clear()
+        // The page can go elsewhere after the proof: the expression itself starts with asking where it is.
+        let elsewhere = "glide: another site", site = handle.origin.address.dropLast()
+        let wrapped = "(() => { \"use strict\"; if (location.origin !== \"\(site)\") throw \"\(elsewhere)\"; return (\n\(expression)\n) })()"
+        var answer = Fields()
+        func ask() throws {
+            let limit = deadline
+            defer { deadline = limit }
+            deadline = min(limit, desk.now() + 5)
+            answer = try link.call(.evaluate, ["expression": wrapped, "returnByValue": true, "awaitPromise": acting,
+                                               "throwOnSideEffect": !acting, "timeout": max(1, Int((deadline - desk.now()) * 1000))],
+                                   on: handle.channel, until: deadline)
+        }
+        if acting { try send(handle, ask) } else { try ask() }
+        let raised = answer["exceptionDetails"] as? Fields, thrown = raised?["exception"] as? Fields
+        guard thrown?["value"] as? String != elsewhere else { throw Outcome.leftSite }
+        var withheld = false
+        do { try clear() } catch {
+            // A script has run by now, and may have led elsewhere: that is no failure, but its answer stays unseen.
+            guard acting, !link.closed, !over else { throw error }
+            withheld = true
+        }
+        if raised != nil {
+            let said = thrown?["description"] as? String ?? thrown?["value"] as? String ?? "exception"
+            let first = said.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            link.notes.append("ERROR " + quoted(withheld ? "withheld" : withoutTokens(first)))
+            throw Outcome.scriptFailed
+        }
+        guard !withheld else { return ["VALUE withheld"] }
+        guard let object = answer["result"] as? Fields, let lines = shown(object) else { throw Outcome.incomplete }
+        return lines
     }
 
     private func held(_ token: String) throws -> (Int, Handle) {
