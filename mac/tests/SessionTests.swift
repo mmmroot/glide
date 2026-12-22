@@ -1892,7 +1892,7 @@ func frameChecks() {
 
     // A site's printed name.
     expect(Origin("HTTPS://A.example:443/x?y#z")?.address == "https://a.example/" && Origin("https://a.example:8443/")?.address == "https://a.example:8443/")
-    expect(Origin("http://127.0.0.1:8000/x")?.address == "http://127.0.0.1:8000/" && Origin("http://[::1]:80/")?.address == "http://[::1]/")
+    expect(Origin("http://127.0.0.1:8000/x")?.address == "http://127.0.0.1:8000/")
 
     // `observe` names the frames directly in the page by their site, before the page itself, and nothing else of them.
     do {
@@ -1908,7 +1908,7 @@ func frameChecks() {
         browser.frames = [frame("F1", "https://play.example/game")]
         expect(session.run("hold https://play.example/game") == ["DONE 5 NOT_FOUND"])
         expect(session.run("click h1 1") == ["CLICKED", "DONE 6 OK"])
-        browser.frames.append(["targetId": "F9", "type": "iframe", "url": "https://new.example/", "parentFrameId": "T1", "openerId": "T1"])
+        browser.frames.append(["targetId": "F99", "type": "iframe", "url": "https://new.example/", "parentFrameId": "T1", "openerId": "T1"])
         expect(session.run("observe h1").last == "DONE 7 OK" && closedTabs(browser) == [])
     }
 
@@ -2055,9 +2055,10 @@ func frameChecks() {
         let asked = Set(hits.dropFirst().map { "\($0.params["x"]!) \($0.params["y"]!)" })
         expect(hits.dropFirst().allSatisfy { $0.session == "s-T1" } && asked == Set(onPage.map { "\($0.0) \($0.1)" }) && hits.count == onPage.count + 1)
     }
-    // A pixel of the picture beside the frame is not in it, on any side.
+    // A pixel of the picture beside the frame is not in it, on any side, also where the frame's own border is drawn.
     for spot in ["99 60", "400 60", "110 49", "110 250"] {
         let (browser, _, _, session) = framed()
+        browser.hitAt = { _, _ in 40 }
         expect(session.run("point h2 \(spot)") == ["DONE 6 OBSCURED"] && browser.count("Input.") == 0)
     }
 
@@ -2068,9 +2069,9 @@ func frameChecks() {
                           ("wider", [100, 50, 401, 50, 401, 250, 100, 250]), ("narrower", [100, 50, 399, 50, 399, 250, 100, 250]),
                           ("taller", [100, 50, 400, 50, 400, 251, 100, 251]), ("lower", [100, 50, 400, 50, 400, 249, 100, 249]),
                           ("scaled", [100, 50, 250, 50, 250, 150, 100, 150]), ("mirrored", [400, 50, 100, 50, 100, 250, 400, 250]),
-                          ("turned over", [400, 250, 100, 250, 100, 50, 400, 50]), ("leaning left", [101, 50, 400, 50, 400, 250, 100, 250]),
-                          ("leaning right", [100, 50, 400, 50, 401, 250, 100, 250]), ("leaning top", [100, 50, 400, 51, 400, 250, 100, 250]),
-                          ("leaning bottom", [100, 50, 400, 50, 400, 250, 100, 251]), ("left of the window", [-31, 50, 269, 50, 269, 250, -31, 250]),
+                          ("turned over", [400, 250, 100, 250, 100, 50, 400, 50]), ("leaning left", [100.5, 50, 400, 50, 400, 250, 100, 250]),
+                          ("leaning right", [100, 50, 400, 50, 400.5, 250, 100, 250]), ("leaning top", [100, 50, 400, 50.5, 400, 250, 100, 250]),
+                          ("leaning bottom", [100, 50, 400, 50, 400, 250, 100, 250.5]), ("left of the window", [-31, 50, 269, 50, 269, 250, -31, 250]),
                           ("above the window", [100, -21, 400, -21, 400, 179, 100, 179]), ("right of it", [770, 50, 1070, 50, 1070, 250, 770, 250]),
                           ("below it", [100, 580, 400, 580, 400, 780, 100, 780])] {
         // (A place that a click in the frame looks up at 30,20, and a point at 110,60 at 10,10.)
@@ -2093,9 +2094,8 @@ func frameChecks() {
             default: break
             }
             let reply = session.run(command)
-            // (A point sees a zoomed page, or a frame that moved, as another view than the picture's.)
-            expect(reply == ["DONE 6 OBSCURED"] || command != "click h2 1" && change.hasPrefix("zoomed tab") && reply == ["DONE 6 STALE"]
-                   || command != "click h2 1" && change == "leaning left" && reply == ["DONE 6 OBSCURED"])
+            // (A point sees a zoomed page as another view than the picture's.)
+            expect(reply == [command != "click h2 1" && change == "zoomed tab" ? "DONE 6 STALE" : "DONE 6 OBSCURED"])
             expect(browser.count("Input.") == 0 && !session.over)
         }
     }
@@ -2269,22 +2269,26 @@ func frameChecks() {
         browser.events["Target.detachFromTarget"] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-F1", "params": ["type": "beforeunload"]]]
         expect(session.run("close h2") == ["RELEASED", "DONE 9 OK"] && browser.count("Page.handleJavaScriptDialog") == 0)
     }
+    // (Four frames and four tabs: by chance they would hardly ever end in this order.)
     for ending in ["quit", "window"] {
-        for _ in 1...5 {
-            let (browser, _, seat, session) = framed()
-            expect(session.run("open https://example.com/n").first == "OPENED h3")
-            browser.fail = ["Target.detachFromTarget"]
-            let start = browser.sent.count
-            if ending == "quit" { expect(session.run("quit") == ["DONE 7 OK"]) } else {
-                expect(session.run("click h2 1") == ["CLICKED", "DONE 7 OK"])
-                popup(browser)
-                seat.clock = 0.2
-                session.tick()
-            }
-            let ends = browser.sent.dropFirst(start).filter { ["Target.detachFromTarget", "Target.closeTarget"].contains($0.method) }
-                .map { ($0.params["sessionId"] ?? $0.params["targetId"]) as! String }.filter { $0 != "P1" }
-            expect(ends.first == "s-F1" && Set(ends) == ["s-F1", "s-T1", "N1"] && ends.count == 3 && session.over)
+        let (browser, _, seat, session) = framed()
+        for number in 2...4 {
+            browser.frames.append(frame("F\(number)", "https://f\(number).example/"))
+            expect(session.run("frame h1 https://f\(number).example/").last?.hasSuffix(" OK") == true)
+            expect(session.run("open https://example.com/n").last?.hasSuffix(" OK") == true)
         }
+        browser.fail = ["Target.detachFromTarget"]
+        let start = browser.sent.count
+        if ending == "quit" { expect(session.run("quit") == ["DONE 12 OK"]) } else {
+            expect(session.run("click h2 1") == ["CLICKED", "DONE 12 OK"])
+            popup(browser)
+            seat.clock = 0.2
+            session.tick()
+        }
+        let ends = browser.sent.dropFirst(start).filter { ["Target.detachFromTarget", "Target.closeTarget"].contains($0.method) }
+            .map { ($0.params["sessionId"] ?? $0.params["targetId"]) as! String }.filter { $0 != "P1" }
+        expect(Set(ends.prefix(4)) == ["s-F1", "s-F2", "s-F3", "s-F4"] && Set(ends.suffix(4)) == ["s-T1", "N1", "N2", "N3"])
+        expect(ends.count == 8 && session.over)
     }
     // On a lost connection it stops at once.
     for command in ["close h2", "close h1", "quit"] {

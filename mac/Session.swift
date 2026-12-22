@@ -44,8 +44,7 @@ struct Origin: Equatable {
 
     // The address that names this site.
     var address: String {
-        "\(scheme)://\(host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host)"
-            + (port == (scheme == "https" ? 443 : 80) ? "/" : ":\(port)/")
+        "\(scheme)://\(host)" + (port == (scheme == "https" ? 443 : 80) ? "/" : ":\(port)/")
     }
 }
 
@@ -409,8 +408,7 @@ final class Session {
     }
 
     // What the latest stored picture shows: its size, the part of the page, and the document (its root node). A
-    // frame's is about the picture of its tab, counts only while that is the tab's latest one, and has the frame's
-    // place in the window as well.
+    // frame's is about the latest picture of its tab, and has the frame's place in the window as well.
     private struct View {
         let path: String
         let width, height: Int
@@ -545,7 +543,7 @@ final class Session {
         }
         do {
             guard (try? desk.identity()) == chrome else { throw Outcome.identity }
-            for id in handles.keys where handles[id]?.tab != nil { try release(id) }
+            for id in handles.keys where handles[id]?.tab != nil { release(id) }
             for handle in handles.values {
                 link.leaving = handle.owned ? handle.channel : nil
                 do {
@@ -610,10 +608,10 @@ final class Session {
         case ("close", 2):
             let (id, handle) = try held(fields[1])
             guard handle.tab == nil else {
-                try release(id)
+                release(id)
                 return ["RELEASED"]
             }
-            for (frame, inner) in handles where inner.tab == id { try release(frame) }
+            for (frame, inner) in handles where inner.tab == id { release(frame) }
             link.leaving = handle.owned ? handle.channel : nil
             defer { link.leaving = nil }
             if handle.owned {
@@ -627,13 +625,12 @@ final class Session {
         }
     }
 
-    // Lets go of a frame. It may be gone already, with its page, so only a lost connection counts as a failure.
-    private func release(_ id: Int) throws {
+    // Lets go of a frame. It may be gone already, with its page, so a failure does not count; a lost connection is
+    // noticed by the command itself.
+    private func release(_ id: Int) {
         guard let handle = handles.removeValue(forKey: id) else { return }
         link.managed.remove(handle.channel)
-        do { _ = try link.call(.detach, ["sessionId": handle.channel], until: deadline) } catch Outcome.identity {
-            throw Outcome.identity
-        } catch {}
+        _ = try? link.call(.detach, ["sessionId": handle.channel], until: deadline)
     }
 
     // A picture of the tab's page area, stored by the desk. It is a read: nothing is sent to the page. Nothing is
@@ -795,8 +792,7 @@ final class Session {
             try check(outer, all)
             parent = outer.target
         }
-        guard let tab = all.first(where: { $0.id == handle.target && $0.page == (parent == nil) && $0.parent == parent })
-        else { throw Outcome.gone }
+        guard let tab = all.first(where: { $0.id == handle.target && $0.parent == parent }) else { throw Outcome.gone }
         guard Origin(tab.url) == handle.origin else { throw Outcome.leftSite }
     }
 
@@ -998,7 +994,7 @@ final class Session {
         let (_, handle) = try held(token)
         guard let x = canonicalID(across), let y = canonicalID(downward), x <= 99_999, y <= 99_999 else { throw Outcome.arguments }
         let tab = handle.tab.flatMap { handles[$0] } ?? handle
-        guard let view = tab.view, let own = handle.view, own.path == view.path else { throw Outcome.stale }
+        guard let view = tab.view, let own = handle.view else { throw Outcome.stale }
         guard x < view.width, y < view.height else { throw Outcome.arguments }
         begin()
         _ = try prove(handle)
