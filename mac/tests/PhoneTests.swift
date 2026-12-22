@@ -27,6 +27,7 @@ final class FakePhone: PhoneScreen {
            let part = parts.first(where: { $0.frame.offsetBy(dx: area.minX, dy: area.minY).contains(spot) }) { return part }
         return over.last { $0.frame.contains(spot) } ?? listed.last { $0.frame.contains(spot) } ?? app
     }
+    func again(_ part: Part) throws -> Part? { listed.first { $0.key == part.key } }
     func turn() throws -> Turn { turned }
     func touch(_ spot: CGPoint, _ contact: Contact) throws {
         touches.append((spot, contact))
@@ -38,7 +39,8 @@ final class FakePhone: PhoneScreen {
     }
     func set(_ text: String, in part: Part) throws {
         did.append("set \(text)")
-        if let place = listed.firstIndex(where: { $0.key == part.key }) { listed[place].value = text }
+        guard let place = listed.firstIndex(where: { $0.key == part.key }) else { return }
+        if part.subrole == "AXSecureTextField" { listed[place].held = text.count } else { listed[place].value = text }
     }
     func home() throws { did.append("home") }
     func open(_ target: String) throws { did.append("open \(target)") }
@@ -138,11 +140,16 @@ enum PhoneTests {
         fake.slow = 0.012
         let slow = one.run("observe").lines
         expect(slow.contains { $0.contains("Send") } && slow.dropLast().last == "PARTLY", "a slow page: \(slow)")
+        expect(one.run("tap \(ref("Send", one))").lines.contains("PARTLY"), "told after a step too")
+        fake.listed = []
+        fake.over = [part(9, "AXGroup", "", 0, 70, 400, 720, pid: 2)]
+        expect(last("picture", one) == "INCOMPLETE", "not every point was asked, so it is not known to tell nothing")
+        fake.over = []
         fake.slow = 0
         expect(!one.run("observe").lines.contains("PARTLY"), "a quick one is asked everywhere")
         // iOS's own clock is not a page.
         fake.over = [part(1, "AXStaticText", "09:41", 0, 0, 400, 50, pid: 3)]
-        expect(one.run("observe").lines.count == 3, "the status bar is left out")
+        expect(one.run("observe").lines.count == 2, "the status bar is left out")
 
         fake.broken = true
         expect(last("observe", one) == "INCOMPLETE", "a reading that failed is not a listing")
@@ -186,6 +193,8 @@ enum PhoneTests {
         expect(last("tap \(ref("Pay", one))", one) == "OBSCURED", "covered")
         fake.over = [part(9, "AXButton", "Accept", 0, 150, 400, 200, pid: 5)]
         expect(last("tap \(ref("Pay", one))", one) == "OBSCURED", "covered by another process")
+        fake.over = [part(9, "AXButton", "Accept", 120, 205, 50, 30, pid: 5)]
+        expect(last("tap \(ref("Pay button", one))", one) == "OBSCURED", "covered by something smaller of another process")
         expect(fake.touches.isEmpty, "none of these touched anything")
         fake.over = [part(9, "AXStaticText", "Pay", 110, 210, 50, 20)]
         expect(one.run("tap \(ref("Pay button", one))").ok, "its own label does not cover it")
@@ -200,6 +209,11 @@ enum PhoneTests {
         fake.listed = [part(1, "AXTextField", "Name", 0, 100, value: "old"), part(2, "AXButton", "Pay", 0, 200),
                        part(3, "AXTextField", "Code", 0, 300, subrole: "AXSecureTextField")]
         fake.onKey = { usage, _ in if usage == 42 { fake.listed[0].value.removeLast() } }
+        // A touch gives the focus to the field that is there.
+        let focus = { (spot: CGPoint) in
+            for place in fake.listed.indices { fake.listed[place].focused = fake.listed[place].frame.contains(CGPoint(x: spot.x * 400, y: spot.y * 800)) }
+        }
+        fake.onTouch = focus
         let name = ref("Name", one), code = ref("Code", one)
         expect(one.run("type \(name) Zoë  O'Neil").ok && fake.listed[0].value == "Zoë  O'Neil", "text replaces what was there, spaces kept")
         expect(last("type \(ref("Pay", one)) x", one) == "NOT_EDITABLE", "a button is not a field")
@@ -207,10 +221,31 @@ enum PhoneTests {
         fake.onKey = { _, _ in fake.listed[0].value = "ZOE" }
         expect(last("type \(name) Zoe", one) == "TEXT_DIFFERS", "a field that made something else of it")
         fake.did = []
-        fake.onKey = { _, _ in }
+        fake.listed[2].held = 3
+        fake.onKey = { _, _ in fake.listed[2].held += 1 }
         let lines = one.run("type \(code) aB1!").lines
         expect(fake.did == ["set ", "key 4", "key 5 shift", "key 30", "key 30 shift"], "a protected field gets keys: \(fake.did)")
         expect(!lines.joined().contains("aB1!"), "and is not told")
+        // The focus moves away after the second key: the third is not sent.
+        fake.did = []
+        fake.onKey = { _, _ in
+            fake.listed[2].held += 1
+            if fake.listed[2].held == 2 { fake.listed[2].focused = false }
+        }
+        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did.count == 3, "a key after the focus left: \(fake.did)")
+        fake.did = []
+        fake.onKey = { _, _ in fake.listed[0].value += "x" }
+        let missed = one.run("type \(code) aB1!").lines
+        expect(missed.count == 1 && fake.did.count == 2, "a key that arrived elsewhere is the last one: \(missed) \(fake.did)")
+        fake.onKey = { _, _ in }
+        fake.onTouch = { _ in for place in fake.listed.indices { fake.listed[place].focused = false } }
+        fake.did = []
+        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == ["set "], "no key without the focus")
+        // Another field that holds the text already does not count.
+        fake.listed[1] = part(2, "AXTextField", "Other", 0, 200, value: "same")
+        expect(last("type \(name) same", one) == "TEXT_DIFFERS", "another field's text")
+        fake.listed[0].enabled = false
+        expect(last("type \(name) x", one) == "NOT_EDITABLE", "a disabled field")
         fake.did = []
         expect(last("type \(code) ä", one) == "INVALID_REQUEST" && fake.did.isEmpty, "a character without a key is refused before anything is typed")
         expect(key("~")! == (53, true) && key("0")! == (39, false) && key("?")! == (56, true) && key("\\")! == (49, false)
