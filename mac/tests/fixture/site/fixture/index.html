@@ -12,6 +12,7 @@
 <label>Secret <input id="secret" type="password" value="not for printing"></label>
 <p><a href="../more/">Same tab link</a></p>
 <p><a href="../more/" target="_blank">New tab link</a></p>
+<div role="button" tabindex="0"><a href="../more/" target="_blank">Wrapped link</a></div>
 <button id="pop" type="button">Script popup</button>
 <button id="ask" type="button">Ask</button>
 <p role="status" aria-label="Asked" id="asked">0</p>
@@ -23,6 +24,10 @@
 <div style="height:3000px"></div>
 <button id="far" type="button">Far button</button>
 <p role="status" aria-label="Far" id="farcount">0</p>
+<div style="position:relative;width:200px;height:40px">
+  <button type="button" style="position:absolute;inset:0">Far covered</button>
+  <div style="position:absolute;inset:0;background:#ddd"></div>
+</div>
 <script>
 let n = 0, a = 0, f = 0;
 add.addEventListener('click', e => { count.textContent = ++n; trusted.textContent = String(e.isTrusted); });

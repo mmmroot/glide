@@ -88,11 +88,11 @@ echo 'open http://127.0.0.1:47613/fixture/' >> in
 
 - **Leave the named site.** A handle remembers the scheme, host and port it was created on. Before every step, and again just before input is sent, the tab must still exist (`TAB_GONE`) on that origin (`LEFT_SITE`). `open` on a site that redirects to another host therefore answers `LEFT_SITE` on the next step; name the final host.
 - **Act on something that changed.** A control is used only while its role and name are what `observe` listed; otherwise `STALE`, and `observe` again.
-- **Click through a cover.** The click point must belong to the control itself; a banner or overlay on top gives `OBSCURED`.
+- **Click through a cover.** The control is scrolled into view first. The click point must then lie inside the page area of the window and belong to the control itself; a banner or overlay on top, an embedded frame under the point, or a zoomed-in (pinched) page gives `OBSCURED`.
 - **Type into protected or locked fields.** Password, one-time-code and card fields give `PROTECTED_FIELD` and their values are never printed; disabled and read-only fields, and a field that does not take focus, give `NOT_EDITABLE`. Text is limited to 2000 bytes without control characters.
-- **Click something that opens a new tab.** Any new tab or window makes Chrome come to the front, so a link, image-map area or form with a new-tab target is never clicked. A link to the same origin is opened as a background tab instead and gets its own handle; anything else is `OPENS_TAB`. Use `open` with the address if you want it.
+- **Click something that opens a new tab.** Any new tab or window makes Chrome come to the front, so a link, image-map area or form with a new-tab target is never clicked, whether it is the control, around it, or under the click point inside it. A link to the same origin is opened as a background tab instead and gets its own handle; anything else is `OPENS_TAB`. So is a submit button tied by a `form` attribute to a form elsewhere in the page, because that form's target is not looked up, and a control more than 256 levels deep. Use `open` with the address if you want it.
 - **Show pickers or prompts.** File pickers are suppressed (`FILE_PICKER_BLOCKED`) and script prompts are dismissed (`DIALOG_DISMISSED`); a leave-page prompt is accepted only when closing a tab the session opened.
-- **Run script, read cookies or storage, watch the network, take screenshots or download.** The connection can name only the eighteen methods in `Method` in `mac/Session.swift`.
+- **Run script, read cookies or storage, watch the network, take screenshots or download.** The connection can name only the nineteen methods in `Method` in `mac/Session.swift`.
 
 ### Limits
 

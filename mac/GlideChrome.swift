@@ -208,10 +208,11 @@ private final class Socket: Wire {
 
     // The first send completes only when Chrome accepts the connection, which waits for the owner's Allow.
     func send(_ text: String, until deadline: TimeInterval) throws {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw Outcome.incomplete }
         let sent = DispatchSemaphore(value: 0)
         var failed = true
         task.send(.string(text)) { failed = $0 != nil; sent.signal() }
-        let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
         guard sent.wait(timeout: .now() + remaining) == .success, !failed else { throw Outcome.incomplete }
     }
 
@@ -231,7 +232,7 @@ private final class Socket: Wire {
     func stop() { task.cancel(with: .goingAway, reason: nil) }
 }
 
-// True when the given process itself listens for TCP connections on the port.
+// True when the given process itself listens for TCP connections on 127.0.0.1 at the port.
 private func listens(_ pid: pid_t, on port: Int) -> Bool {
     let stride = MemoryLayout<proc_fdinfo>.stride
     let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
@@ -244,7 +245,8 @@ private func listens(_ pid: pid_t, on port: Int) -> Bool {
         guard proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
               info.psi.soi_kind == SOCKINFO_TCP else { continue }
         let tcp = info.psi.soi_proto.pri_tcp
-        if tcp.tcpsi_state == TSI_S_LISTEN,
+        if tcp.tcpsi_state == TSI_S_LISTEN, Int32(tcp.tcpsi_ini.insi_vflag) & INI_IPV4 != 0,
+           tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr == INADDR_LOOPBACK.bigEndian,
            Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))) == port { return true }
     }
     return false
