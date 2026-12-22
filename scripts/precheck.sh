@@ -12,6 +12,6 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 options=(-swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors)
-swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/GlideChrome.swift -o "$tmp/glide-chrome"
-swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/tests/PolicyTests.swift mac/tests/SessionTests.swift -o "$tmp/tests"
+swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/Serve.swift mac/GlideChrome.swift -o "$tmp/glide-chrome"
+swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/Serve.swift mac/tests/PolicyTests.swift mac/tests/SessionTests.swift mac/tests/ServeTests.swift -o "$tmp/tests"
 "$tmp/tests"
