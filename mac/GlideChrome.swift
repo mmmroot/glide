@@ -282,13 +282,15 @@ private func runSession() throws {
         front: { onMainLoop { NSWorkspace.shared.frontmostApplication?.processIdentifier } ?? nil },
         activate: { pid in
             (try? briefly { () throws -> Bool in
-                // Every try, also a repeated one, activates only while the validated Chrome is the one in front.
-                guard let done = onMainLoop({ () -> Bool? in
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.pid,
-                          (try? chrome.stillRunning()) != nil else { return false }
-                    return NSRunningApplication(processIdentifier: pid)?.activate()
-                }), let activated = done else { throw Outcome.identity }
-                return activated
+                // Every try, also a repeated one: the validated Chrome is still running, then it is still the one
+                // in front, and only then is the application looked up and activated.
+                guard let tried = onMainLoop({ Result { () throws -> Bool in
+                    try chrome.stillRunning()
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.pid else { return false }
+                    guard let app = NSRunningApplication(processIdentifier: pid) else { throw Outcome.identity }
+                    return app.activate()
+                } }) else { throw Outcome.identity }
+                return try tried.get()
             }) ?? false
         },
         now: { ProcessInfo.processInfo.systemUptime },
