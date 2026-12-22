@@ -66,8 +66,12 @@ private final class Questions: NSObject {
     @objc(accessibilityTranslationRootParentWithToken:) func parent(_ token: String) -> AnyObject? { nil }
 }
 
+private func privateFolder() throws -> String {
+    try keptFolder(parent: NSHomeDirectory() + "/Library/Application Support", create: true)
+}
+
 // Runs a tool of Xcode's and gives what it printed.
-@discardableResult private func simctl(_ arguments: [String]) throws -> Data {
+@discardableResult private func simctl(_ arguments: [String], failing: Outcome = .incomplete) throws -> Data {
     let process = Process(), output = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
     process.arguments = ["simctl"] + arguments
@@ -77,7 +81,7 @@ private final class Questions: NSObject {
     try process.run()
     let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    guard process.terminationStatus == 0 else { throw Outcome.notFound }
+    guard process.terminationStatus == 0 else { throw failing }
     return data
 }
 
@@ -139,6 +143,9 @@ final class Simulator: PhoneScreen {
                     focused: flag("accessibilityFocused"),
                     frame: (element.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue ?? .zero,
                         spot: (element.value(forKey: "accessibilityActivationPoint") as? NSValue)?.pointValue)
+        // Written as dots, one for each.
+        if secure { part.held = text("accessibilityValue").filter { $0 == "•" }.count }
+        if !part.frame.minX.isFinite || !part.frame.minY.isFinite || !part.frame.width.isFinite || !part.frame.height.isFinite { part.frame = .zero }
         if part.spot == .zero { part.spot = nil }    // None told.
         known[key] = part
         return part
@@ -154,12 +161,12 @@ final class Simulator: PhoneScreen {
     func parts() throws -> [Part] {
         try answered {
             guard let front = translator.front(0, token), let root = element(front) else { throw Outcome.incomplete }
-            var all = [Part](), waiting = [root]
+            var all = [Part](), waiting = [root], seen = Set<String>()
             elements = [:]
             known = [:]
             while let next = waiting.popLast() {
                 guard all.count < 2000 else { throw Outcome.incomplete }
-                guard let part = part(next) else { continue }
+                guard let part = part(next), seen.insert(part.key).inserted else { continue }
                 all.append(part)
                 waiting += (next.value(forKey: "accessibilityChildren") as? [NSObject] ?? []).reversed()
             }
@@ -171,13 +178,20 @@ final class Simulator: PhoneScreen {
         try answered { translator.object(at: spot, 0, token).flatMap(element).flatMap(part) }
     }
 
+    func again(_ part: Part) throws -> Part? {
+        guard let element = elements[part.key] else { return nil }
+        known[part.key] = nil
+        return try answered { self.part(element) }
+    }
+
     func turn() throws -> Turn {
         let told = String(decoding: try simctl(["io", udid, "enumerate"]), as: UTF8.self)
+        // `Ambiguous` stands for a screen that is not lit. Two that are, or one turned another way, and it would be a
+        // guess where a touch lands.
         let turns = told.components(separatedBy: "UI Orientation: ").dropFirst()
-            .compactMap { Turn(rawValue: String($0.prefix { $0 != "\n" }).trimmingCharacters(in: .whitespaces)) }
-        // Two lit screens, or none, and it would be a guess where a touch lands.
-        guard turns.count == 1 else { throw Outcome.ambiguous }
-        return turns[0]
+            .map { String($0.prefix { $0 != "\n" }).trimmingCharacters(in: .whitespaces) }.filter { $0 != "Ambiguous" }
+        guard turns.count == 1, let turn = Turn(rawValue: turns[0]) else { throw Outcome.ambiguous }
+        return turn
     }
 
     // MARK: Touches and keys
@@ -250,7 +264,9 @@ final class Simulator: PhoneScreen {
 
     func set(_ text: String, in part: Part) throws {
         guard let element = elements[part.key] else { throw Outcome.stale }
-        try answered { _ = element.perform(NSSelectorFromString("setAccessibilityValue:"), with: text) }
+        let setter = NSSelectorFromString("setAccessibilityValue:")
+        guard element.responds(to: setter) else { throw Outcome.notEditable }
+        try answered { _ = element.perform(setter, with: text) }
     }
 
     func home() throws {
@@ -263,13 +279,17 @@ final class Simulator: PhoneScreen {
 
     // MARK: Xcode's own tool
 
-    func open(_ target: String) throws { try simctl([target.contains(":") ? "openurl" : "launch", udid, target]) }
+    func open(_ target: String) throws { try simctl([target.contains(":") ? "openurl" : "launch", udid, target], failing: .notFound) }
 
-    // One file per simulator in this user's own temporary folder, as many pixels wide as the screen has points.
+    // One file per simulator, replaced by the next, in the folder only this user can open; as many pixels wide as the screen has points.
     func picture() throws -> String {
-        let path = NSTemporaryDirectory() + "glide-ios-\(udid).png"
-        guard let size = try parts().first?.frame.size else { throw Outcome.incomplete }
+        let path = try privateFolder() + "/ios-\(udid).png"
+        guard let app = try parts().first, app.role == "AXApplication", (1...20_000).contains(app.frame.width),
+              (1...20_000).contains(app.frame.height) else { throw Outcome.incomplete }
+        let size = app.frame.size
+        try? FileManager.default.removeItem(atPath: path)
         try simctl(["io", udid, "screenshot", "--type=png", path])
+        guard chmod(path, 0o600) == 0 else { throw Outcome.place }
         guard let image = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: path))),
               let small = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -299,6 +319,7 @@ enum GlideIOS {
     }
 
     static func main() {
+        umask(0o077)
         signal(SIGPIPE, SIG_IGN)
         signal(SIGALRM) { _ in _exit(3) }
         alarm(25)
@@ -308,12 +329,12 @@ enum GlideIOS {
             if arguments[0] == "devices" { return try devices() }
             guard let udid = UUID(uuidString: arguments[0])?.uuidString else { throw Outcome.arguments }
             // One at a time on a simulator: two operators would act on each other's screens.
-            let lock = Darwin.open(NSTemporaryDirectory() + "glide-ios-\(udid).lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            let lock = Darwin.open(try privateFolder() + "/ios-\(udid).lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Outcome.running }
             let phone = Phone(try Simulator(udid), now: { ProcessInfo.processInfo.systemUptime },
                               pause: { Thread.sleep(forTimeInterval: $0) })
             while let line = readLine() {
-                alarm(30)
+                alarm(120)
                 let (lines, ok) = phone.run(line)
                 print(lines.joined(separator: "\n"))
                 fflush(stdout)

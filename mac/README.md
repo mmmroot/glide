@@ -237,7 +237,7 @@ The simulator is always named by its identifier; Glide never picks one and never
 | `scroll down` | Also `up`, `left`, `right`: moves on by up to half a screen. `scroll down k3m9x` does it over that control. |
 | `home` | The Home button. |
 | `open com.apple.Preferences` | Starts an app, or opens an address such as `https://…` or an app's own scheme. |
-| `picture` | Stores a picture of a screen that tells nothing, one pixel per point: `PICTURE <width> <height> <path>`. Otherwise `READ_INSTEAD`; `picture anyway` takes it all the same. |
+| `picture` | Stores a picture of a screen that tells nothing, one pixel per point: `PICTURE <width> <height> <path>` (one per simulator, in Glide's private folder, replaced by the next). Otherwise `READ_INSTEAD`; `picture anyway` takes it all the same. |
 | `point 200 300` | Touches that point of the screen, which is also a pixel of the picture. |
 
 Everything that acts waits until the screen is quiet and tells what came of it: `- …` and `+ …` lines, or `NEW APP` or `NEW SCREEN` and the whole listing, or `NO_CHANGES`. `STILL_CHANGING` means it did not rest within 6 s. So one step needs no look before or after it:
@@ -249,10 +249,10 @@ tap k3m9x               - [k3m9x] switch "Gift wrap" off
 ```
 
 - **Names.** A name follows from what a control is (its process, role, label and identifier; for look-alikes also their place), so it stays the same from one run to the next and when the control moves. A control that is gone or was renamed is `STALE`, never another control.
-- **Only what is there is touched.** The screen is read again right before each step. `OFF_SCREEN`: scroll first. `OBSCURED`: something else is at that spot.
+- **Only what is there is touched.** The screen is read again right before each step. `OFF_SCREEN`: scroll first. `OBSCURED`: something else is at that spot, or a part of another process, such as the content of a home-screen widget; `point` touches a spot whatever is there.
 - **What an app does not tell itself**, a web page in it, a share sheet, another app's sheet or a system prompt, is found by asking what is at the points left over. That takes about a second for a page. `PARTLY` means the answers came so slowly that not every point was asked. Parts of less than about 13 by 26 points can be missed.
 - **A list tells about what the screen shows.** Scroll for more.
-- **Text** is checked after typing: `TEXT_DIFFERS` when no field holds exactly it (a field may format what it gets). A protected field is typed into key by key, needs plain ASCII and a US keyboard layout in the simulator, and neither its content nor what was typed is ever told. Use test accounts only.
+- **Text** is checked after typing: `TEXT_DIFFERS` when the field does not hold exactly it (it may format what it gets, or lost the focus). A protected field is typed into key by key, each one confirmed by the number of dots before the next is sent, so that a password does not go on in another field; it needs plain ASCII and a US keyboard layout in the simulator, and neither its content nor what was typed is ever told. Use test accounts only.
 - The on-screen keyboard is one line, `keyboard`. The status bar is left out.
 - Not covered: a device that shows two screens at once (`AMBIGUOUS`), pinching and other gestures of two fingers, a long touch, dragging.
 

@@ -12,6 +12,7 @@ struct Part {
     var subrole = ""
     var label = ""
     var value = ""
+    var held = 0                // How many characters a protected field holds; never which.
     var id = ""
     var enabled = true
     var selected = false
@@ -41,6 +42,8 @@ protocol PhoneScreen: AnyObject {
     // The app in front, itself first, then everything it tells, in its order. A part that did not answer is an error.
     func parts() throws -> [Part]
     func part(at spot: CGPoint) throws -> Part?
+    // The same element as it is now.
+    func again(_ part: Part) throws -> Part?
     func turn() throws -> Turn
     func touch(_ spot: CGPoint, _ contact: Contact) throws
     func press(usage: UInt64, shift: Bool) throws
@@ -94,11 +97,11 @@ private func withoutKeyboard(_ parts: [Part]) -> (parts: [Part], keyboard: Bool)
 // Five letters or digits that follow from what the control is: its process, role, name and identifier. Controls that
 // share all of these also count their place, so one that moved is gone rather than mistaken for its neighbour.
 private func shortNames(_ parts: [Part]) -> [String] {
-    let plain = parts.map { [String($0.pid), $0.role, $0.subrole, $0.label, $0.id].joined(separator: "\u{1}") }
+    let plain = parts.map { [String($0.pid), $0.role, $0.subrole, $0.label, $0.id].map { "\($0.utf8.count):\($0)" }.joined() }
     let count = Dictionary(plain.map { ($0, 1) }, uniquingKeysWith: +)
     return zip(parts, plain).map { part, name in
         let frame = part.frame
-        let whole = count[name] == 1 ? name : name + "\u{1}\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width)),\(Int(frame.height))"
+        let whole = count[name] == 1 ? name : name + "@\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width)),\(Int(frame.height))"
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for byte in whole.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
         hash ^= hash >> 32
@@ -195,8 +198,8 @@ final class Phone {
         case "point":
             // For what is only drawn: a point of the screen, which is also a pixel of `picture`.
             let numbers = rest.split(separator: " ").compactMap { Int($0) }
-            let before = try read()
             guard numbers.count == 2, rest.split(separator: " ").count == 2 else { throw Outcome.arguments }
+            let before = try read()
             let spot = CGPoint(x: numbers[0], y: numbers[1])
             guard before.app.frame.contains(spot) else { throw Outcome.offScreen }
             try tap(Target(spot: spot, size: before.app.frame.size))
@@ -230,7 +233,11 @@ final class Phone {
             try tell(since: before, opening: true, &lines)
         case "picture":
             guard ["", "anyway"].contains(rest) else { throw Outcome.arguments }
-            if rest.isEmpty, try !read().entries.isEmpty { throw Outcome.readInstead }
+            if rest.isEmpty {
+                let reading = try read()
+                guard reading.entries.isEmpty else { throw Outcome.readInstead }
+                guard !reading.partly else { throw Outcome.incomplete }
+            }
             lines = ["PICTURE " + (try screen.picture())]
         default: throw Outcome.arguments
         }
@@ -300,12 +307,10 @@ final class Phone {
         guard !shown.isNull, shown.width >= 1, shown.height >= 1 else { throw Outcome.offScreen }
         let spot = part.spot.flatMap { shown.contains($0) ? $0 : nil } ?? CGPoint(x: shown.midX, y: shown.midY)
         guard let hit = try screen.part(at: spot) else { throw Outcome.obscured }
-        let within = part.frame.insetBy(dx: -1, dy: -1).contains(hit.frame)
-        // One that does not hold the spot tells its place within its own process (a widget): its size has to do.
-        let own = hit.pid != part.pid && !hit.frame.contains(spot)
-            && hit.frame.width <= part.frame.width && hit.frame.height <= part.frame.height
-        // What holds others is not touched where one of them is.
-        guard hit.key == part.key || !containers.contains(part.role) && (within || own) else { throw Outcome.obscured }
+        // Another process's part never counts as within: it may as well lie over the control. And what holds others is
+        // not touched where one of them is.
+        let within = hit.pid == part.pid && part.frame.insetBy(dx: -1, dy: -1).contains(hit.frame) && !containers.contains(part.role)
+        guard hit.key == part.key || within else { throw Outcome.obscured }
         return Target(spot: spot, size: reading.app.frame.size)
     }
 
@@ -349,21 +354,36 @@ final class Phone {
     // typed into key by key; it is never read back.
     private func type(_ text: String, into ref: String, _ lines: inout [String]) throws {
         let before = try read(), part = try locate(ref, in: before)
-        guard fields.contains(part.role) else { throw Outcome.notEditable }
+        guard fields.contains(part.role), part.enabled else { throw Outcome.notEditable }
         let secret = part.subrole == "AXSecureTextField", keys = text.unicodeScalars.map(key)
         guard !secret || keys.allSatisfy({ $0 != nil }) else { throw Outcome.arguments }
         try tap(try reach(ref, in: before))
         pause(0.5)
         try screen.set(secret ? "" : text + ".", in: part)
         pause(0.1)
+        // Keys go wherever the focus is, so the field has to hold what was set, and each key of a protected one has to
+        // arrive in it before the next is sent.
+        func holds(_ check: (Part) -> Bool) throws {
+            for _ in 0..<25 {
+                if let field = try screen.again(part), field.subrole == part.subrole,
+                   field.focused || field.pid != before.app.pid, check(field) { return }
+                pause(0.02)
+            }
+            throw Outcome.differs
+        }
         if secret {
-            for case let (usage, shift)? in keys { try screen.press(usage: usage, shift: shift) }
+            try holds { $0.held == 0 }
+            for (count, (usage, shift)) in keys.compactMap({ $0 }).enumerated() {
+                try screen.press(usage: usage, shift: shift)
+                try holds { $0.held == count + 1 }
+            }
         } else {
+            try holds { $0.value == text + "." }
             try screen.press(usage: 42, shift: false)
         }
         let after = try settled(since: before)
-        lines = told(before, after.reading) + partly(after.reading) + (after.resting ? [] : ["STILL_CHANGING"])
-        if !secret, !after.reading.parts.contains(where: { fields.contains($0.role) && $0.value == text }) { throw Outcome.differs }
+        lines = told(before, after.reading) + partly(before.partly ? before : after.reading) + (after.resting ? [] : ["STILL_CHANGING"])
+        if !secret, !after.reading.parts.contains(where: { $0.key == part.key && $0.value == text }) { throw Outcome.differs }
     }
 
     // Reads until the screen has been the same for 0.3 s. With nothing new it waits 1.5 s, and for something
@@ -384,10 +404,10 @@ final class Phone {
 
     private func tell(since before: Reading?, opening: Bool = false, _ lines: inout [String]) throws {
         let (after, resting) = try settled(since: before, opening: opening)
-        lines = told(before, after) + partly(after) + (resting ? [] : ["STILL_CHANGING"])
+        lines = told(before, after) + partly(before?.partly == true ? before : after) + (resting ? [] : ["STILL_CHANGING"])
     }
 
-    private func partly(_ reading: Reading) -> [String] { reading.partly ? ["PARTLY"] : [] }
+    private func partly(_ reading: Reading?) -> [String] { reading?.partly == true ? ["PARTLY"] : [] }
 
     private func told(_ before: Reading?, _ after: Reading) -> [String] {
         guard let before, before.app.key == after.app.key else { return ["NEW APP", after.heading] + bounded(after.entries.map(Reading.show), next: true) }
