@@ -1015,6 +1015,26 @@ func watchChecks() {
         expect(turns == 199)
     }
 
+    // A question to a run loop is answered on that loop; one that is not answered in time is withdrawn for good.
+    do {
+        let loop = CFRunLoopGetCurrent()!
+        let alive = Timer(timeInterval: 60, repeats: false) { _ in }
+        RunLoop.current.add(alive, forMode: .default)
+        let count = Asked<Int>(), got = Asked<Int>()
+        count.value = 0
+        // Nobody runs this loop while the caller waits on it.
+        expect(asked(on: loop, within: 0.05) { () -> Int in count.value! += 1; return 1 } == nil)
+        CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        expect(count.value == 0)
+        Thread.detachNewThread {
+            got.value = asked(on: loop, within: 5) { () -> Int in count.value! += 1; return 7 }
+            CFRunLoopStop(loop)
+        }
+        CFRunLoopRunInMode(.defaultMode, 5, false)
+        expect(got.value == 7 && count.value == 1)
+        alive.invalidate()
+    }
+
     // The re-check wants the validated instance and ignores other processes with the same bundle id.
     expect((try? validatedInstance(among: [1, 2, 3]) { $0 == 2 }) == 2)
     rejects(.identity) { _ = try validatedInstance(among: [1, 3]) { $0 == 2 } }
@@ -1055,6 +1075,16 @@ func watchChecks() {
         browser.fail = ["Target.getTargets"]
         expect(session.run("quit") == ["DONE 5 OK"] && session.over && closedTabs(browser) == ["N1"])
         expect(session.watchEnd == nil)
+    }
+    // quit also deals with a window that came just before it, and still succeeds.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        expect(session.run("quit") == ["FOCUS RESTORED", "DONE 4 OK"] && closedTabs(browser) == ["P1"] && seat.activated == [900])
+        expect(session.over && !session.verdict)
     }
     // Any other command reports a failing check as its own outcome and changes nothing.
     do {

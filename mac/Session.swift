@@ -72,6 +72,32 @@ func retrying<T>(until limit: TimeInterval, now: () -> TimeInterval, turn: () ->
 
 // The re-check of a running session looks for the instance it validated at the start. Other processes that carry
 // Chrome's bundle id are not that instance and are ignored: the connection goes to a port that instance owns.
+final class Asked<T>: @unchecked Sendable {
+    let lock = NSLock()
+    var value: T?
+    var withdrawn = false
+}
+
+// Puts a question on a run loop and waits for the answer. One that does not come in time is nil, and the question
+// is withdrawn: it is never asked later, when nobody is waiting for it any more.
+func asked<T>(on loop: CFRunLoop, within limit: TimeInterval, _ ask: @escaping () -> T) -> T? {
+    let answer = Asked<T>(), done = DispatchSemaphore(value: 0)
+    CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+        answer.lock.lock()
+        defer { answer.lock.unlock() }
+        guard !answer.withdrawn else { return }
+        answer.value = ask()
+        done.signal()
+    }
+    CFRunLoopWakeUp(loop)
+    _ = done.wait(timeout: .now() + limit)
+    // Taking the lock waits for a question that is being answered right now, so its answer is not lost.
+    answer.lock.lock()
+    defer { answer.lock.unlock() }
+    answer.withdrawn = true
+    return answer.value
+}
+
 func validatedInstance<T>(among candidates: [T], _ isValidated: (T) -> Bool) throws -> T {
     let same = candidates.filter(isValidated)
     guard same.count == 1 else { throw Outcome.identity }
@@ -353,8 +379,9 @@ final class Session {
             do {
                 guard !over else { throw Outcome.identity }
                 guard (try? desk.identity()) == chrome else { throw Outcome.identity }
-                // Whatever an earlier step caused is dealt with first. Cleanup must not depend on a tab list.
-                if line != "quit" { try sweep() }
+                // Whatever an earlier step caused is dealt with first. `quit` tries as well, but its cleanup
+                // must not depend on a tab list.
+                if line == "quit" { try? sweep() } else { try sweep() }
                 reply = try step(line)
             } catch {
                 reply = []
