@@ -400,6 +400,7 @@ final class Session {
 
     // What the latest stored picture shows: its size, the part of the page, and the document (its root node).
     private struct View {
+        let path: String
         let width, height: Int
         let sight: Sight
         let root: Int
@@ -607,8 +608,12 @@ final class Session {
                 return protected(attributes(node))
             }
             guard !hides else { throw Outcome.protectedField }
-            guard let sight = try? sight(handle), let root = root(nodes) else { return nil }
-            return (sight, root)
+            do {
+                let sight = try sight(handle)
+                return root(nodes).map { (sight, $0) }
+            } catch Outcome.identity {
+                throw Outcome.identity  // Nothing is stored for a Chrome that is gone.
+            } catch { return nil }
         }
         let first = try clear()
         // The capture gets 5 s of the command's time, and the second look keeps the rest.
@@ -624,11 +629,15 @@ final class Session {
         // A point can be clicked only on a picture during which the page neither scrolled, resized nor changed document.
         handles[id]?.view = nil
         if let first, let last, first == last {
-            handles[id]?.view = View(width: size.width, height: size.height, sight: last.0, root: last.1)
+            handles[id]?.view = View(path: path, width: size.width, height: size.height, sight: last.0, root: last.1)
         }
         // The oldest goes only once the new one is stored.
         pictures.append(path)
-        if pictures.count > 8 { desk.drop(pictures.removeFirst()) }
+        if pictures.count > 8 {
+            let oldest = pictures.removeFirst()
+            desk.drop(oldest)
+            for (id, handle) in handles where handle.view?.path == oldest { handles[id]?.view = nil }
+        }
         return "PICTURE \(size.width) \(size.height) \(path)"
     }
 
@@ -772,9 +781,19 @@ final class Session {
         return Sight(width: width, height: height, left: left, down: down, zoom: seen["zoom"] as? Double)
     }
 
+    // One spot for the hit test and for the click. Chrome hit-tests at whole pixels of the page (measured on Chrome
+    // 159: a window-relative point misses once the page is scrolled) and clicks at a place in the window. On a page
+    // scrolled by a fraction of a pixel the click goes exactly where the hit test looked, inside the pixel asked for.
+    private func spot(_ x: Double, _ y: Double, _ sight: Sight) -> (Fields, Double, Double) {
+        let across = (x + sight.left).rounded(.up), downward = (y + sight.down).rounded(.up)
+        return (["x": Int(across), "y": Int(downward)], across - sight.left, downward - sight.down)
+    }
+
+    private func topmost(_ node: Fields) -> Bool { node["parentId"] == nil || node["parentId"] is NSNull }
+
     // The page's document: the one node at the top of the tree. None or several name no document.
     private func root(_ nodes: [Fields]) -> Int? {
-        let tops = nodes.filter { !($0["parentId"] is String) && text($0, "role") == "RootWebArea" }
+        let tops = nodes.filter { topmost($0) && text($0, "role") == "RootWebArea" }
         return tops.count == 1 ? tops[0]["backendDOMNodeId"] as? Int : nil
     }
 
@@ -861,10 +880,8 @@ final class Session {
         // The point must be a real spot inside the window's page area.
         guard xs.max()! - xs.min()! >= 1, ys.max()! - ys.min()! >= 1, centre.0 >= 0, centre.1 >= 0,
               centre.0 < min(sight.width, 100_000), centre.1 < min(sight.height, 100_000) else { throw Outcome.obscured }
-        let x = Int(centre.0), y = Int(centre.1)
-        // It must also belong to the chosen element, not to something drawn over it. Chrome hit-tests in page
-        // coordinates (measured on Chrome 159: a window-relative point misses once the page is scrolled).
-        let spot: Fields = ["x": Int((centre.0 + sight.left).rounded()), "y": Int((centre.1 + sight.down).rounded())]
+        // It must also belong to the chosen element, not to something drawn over it.
+        let (spot, x, y) = spot(centre.0, centre.1, sight)
         let within = try describe(element.backend, handle, deep: true)
         guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
               within.inside.contains(top) else { throw Outcome.obscured }
@@ -894,7 +911,7 @@ final class Session {
         let left = ((Double(x) + 0.5) / scale).rounded(.down), top = ((Double(y) + 0.5) / scale).rounded(.down)
         // The display may round the last row up. Across that cannot be: the scale comes from the widths.
         guard top < sight.height else { throw Outcome.obscured }
-        let spot: Fields = ["x": Int((left + sight.left).rounded()), "y": Int((top + sight.down).rounded())]
+        let (spot, across, downward) = spot(left, top, sight)
         guard let hit = try? link.call(.hit, spot, on: handle.channel, until: deadline),
               let backend = hit["backendNodeId"] as? Int else { throw Outcome.obscured }
         // A click reaches into frames, and what is in one is another document, perhaps another site's.
@@ -912,17 +929,17 @@ final class Session {
                 else { throw Outcome.opensTab }
             }
             // A walk that does not reach the top of the page proves nothing, so it refuses.
-            guard let parent = current["parentId"] as? String else {
+            if topmost(current) {
                 guard current["backendDOMNodeId"] as? Int == view.root else { throw Outcome.opensTab }
                 break
             }
-            guard depth < 256, let next = byID[parent] else { throw Outcome.opensTab }
+            guard depth < 256, let next = (current["parentId"] as? String).flatMap({ byID[$0] }) else { throw Outcome.opensTab }
             current = next
         }
-        return try strike(handle, Int(left), Int(top))
+        return try strike(handle, across, downward)
     }
 
-    private func strike(_ handle: Handle, _ x: Int, _ y: Int) throws -> [String] {
+    private func strike(_ handle: Handle, _ x: Double, _ y: Double) throws -> [String] {
         try send(handle) {
             for (kind, button, count) in [("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 1)] {
                 _ = try self.link.call(.mouse, ["type": kind, "x": x, "y": y, "button": button, "clickCount": count],
