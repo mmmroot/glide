@@ -27,6 +27,7 @@ enum Outcome: String, Error {
     case leftSite = "LEFT_SITE"
     case stale = "STALE"
     case obscured = "OBSCURED"
+    case inFrame = "IN_FRAME"
     case opensTab = "OPENS_TAB"
     case protectedField = "PROTECTED_FIELD"
     case notEditable = "NOT_EDITABLE"

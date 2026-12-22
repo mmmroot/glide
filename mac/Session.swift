@@ -264,6 +264,9 @@ private func attributes(_ node: Fields) -> [String: String] {
     return result
 }
 
+// Elements that hold another document.
+private let frameOwners: Set<String> = ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME", "PORTAL"]
+
 // Whether activating this node opens another tab or window. `control` is the node that takes the click itself.
 private func opensTab(_ name: String, _ attributes: [String: String], control: Bool) -> Bool {
     func elsewhere(_ target: String?) -> Bool { !["", "_self", "_parent", "_top"].contains((target ?? "").lowercased()) }
@@ -386,6 +389,20 @@ final class Session {
         let origin: Origin
         let owned: Bool
         var elements = [Element]()
+        var view: View?
+    }
+
+    // Which part of the page the window shows, in the page's own pixels.
+    private struct Sight: Equatable {
+        let width, height, left, down: Double
+        let zoom: Double?
+    }
+
+    // What the latest stored picture shows: its size, the part of the page, and the document (its root node).
+    private struct View {
+        let width, height: Int
+        let sight: Sight
+        let root: Int
     }
 
     private struct Tab {
@@ -551,7 +568,8 @@ final class Session {
             let (lines, elements) = try outline(try tree(handle)) { protected(try self.describe($0, handle).attributes) }
             handles[id]?.elements = elements
             return lines
-        case ("picture", 2): return [try picture(try held(fields[1]).1)]
+        case ("picture", 2): return [try picture(fields[1])]
+        case ("point", 4): return try point(fields[1], fields[2], fields[3])
         case ("click", 3): return try click(fields[1], fields[2])
         case ("type", 4...): return try type(fields[1], fields[2], fields.dropFirst(3).joined(separator: " "))
         case ("key", 3):
@@ -577,17 +595,22 @@ final class Session {
 
     // A picture of the tab's page area, stored by the desk. It is a read: nothing is sent to the page. Nothing is
     // stored unless the tab is on its origin and shows no protected value, both before and after the capture.
-    private func picture(_ handle: Handle) throws -> String {
-        func clear() throws {
+    private func picture(_ token: String) throws -> String {
+        let (id, handle) = try held(token)
+        // Answers what the window shows, or nil when that cannot be told: then the picture is only to look at.
+        func clear() throws -> (Sight, Int)? {
             _ = try prove(handle)
-            let hides = try guarded(try tree(handle)) { backend in
+            let nodes = try tree(handle)
+            let hides = try guarded(nodes) { backend in
                 guard let node = try self.link.call(.describe, ["backendNodeId": backend], on: handle.channel,
                                                     until: self.deadline)["node"] as? Fields else { throw Outcome.incomplete }
                 return protected(attributes(node))
             }
             guard !hides else { throw Outcome.protectedField }
+            guard let sight = try? sight(handle), let root = root(nodes) else { return nil }
+            return (sight, root)
         }
-        try clear()
+        let first = try clear()
         // The capture gets 5 s of the command's time, and the second look keeps the rest.
         let limit = deadline
         deadline = min(limit, desk.now() + 5)
@@ -596,8 +619,13 @@ final class Session {
         // 16 MiB of picture is 22,369,624 characters of base64; a longer answer is not decoded at all.
         guard let coded = try answer.get()["data"] as? String, coded.utf8.count <= 22_369_624,
               let data = Data(base64Encoded: coded), data.count <= 16 << 20, let size = pngSize(data) else { throw Outcome.incomplete }
-        try clear()
+        let last = try clear()
         let path = try desk.keep(data)
+        // A point can be clicked only on a picture during which the page neither scrolled, resized nor changed document.
+        handles[id]?.view = nil
+        if let first, let last, first == last {
+            handles[id]?.view = View(width: size.width, height: size.height, sight: last.0, root: last.1)
+        }
         // The oldest goes only once the new one is stored.
         pictures.append(path)
         if pictures.count > 8 { desk.drop(pictures.removeFirst()) }
@@ -733,6 +761,23 @@ final class Session {
         return nodes
     }
 
+    private func sight(_ handle: Handle) throws -> Sight {
+        let metrics = try link.call(.layout, on: handle.channel, until: deadline)
+        guard let page = metrics["cssLayoutViewport"] as? Fields, let seen = metrics["cssVisualViewport"] as? Fields,
+              let width = page["clientWidth"] as? Double, let height = page["clientHeight"] as? Double,
+              let left = page["pageX"] as? Double, let down = page["pageY"] as? Double,
+              (0..<1e9).contains(left), (0..<1e9).contains(down),
+              seen["scale"] as? Double == 1, seen["offsetX"] as? Double == 0, seen["offsetY"] as? Double == 0
+        else { throw Outcome.obscured }
+        return Sight(width: width, height: height, left: left, down: down, zoom: seen["zoom"] as? Double)
+    }
+
+    // The page's document: the one node at the top of the tree. None or several name no document.
+    private func root(_ nodes: [Fields]) -> Int? {
+        let tops = nodes.filter { !($0["parentId"] is String) && text($0, "role") == "RootWebArea" }
+        return tops.count == 1 ? tops[0]["backendDOMNodeId"] as? Int : nil
+    }
+
     // `inside` is the node and what it contains in its own document; `opens` is the part of it that sits in a new-tab link or form.
     private func describe(_ backend: Int, _ handle: Handle, deep: Bool = false) throws
         -> (name: String, attributes: [String: String], inside: Set<Int>, opens: Set<Int>) {
@@ -744,7 +789,7 @@ final class Session {
         var inside = Set<Int>(), opens = Set<Int>(), queue = [(node, false)]
         while let (next, risky) = queue.popLast() {
             // Another document is never part of the element: a click there is a click somewhere else.
-            guard !["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME", "PORTAL"].contains(name(next)) else { continue }
+            guard !frameOwners.contains(name(next)) else { continue }
             if let id = next["backendNodeId"] as? Int {
                 inside.insert(id)
                 if risky { opens.insert(id) }
@@ -809,27 +854,75 @@ final class Session {
             current = next
         }
         let quads = try link.call(.quads, ["backendNodeId": element.backend], on: handle.channel, until: deadline)["quads"]
-        let metrics = try link.call(.layout, on: handle.channel, until: deadline)
-        guard let quad = (quads as? [[Double]])?.first, quad.count == 8, quad.allSatisfy(\.isFinite),
-              let page = metrics["cssLayoutViewport"] as? Fields, let seen = metrics["cssVisualViewport"] as? Fields,
-              let width = page["clientWidth"] as? Double, let height = page["clientHeight"] as? Double,
-              let left = page["pageX"] as? Double, let down = page["pageY"] as? Double,
-              (0..<1e9).contains(left), (0..<1e9).contains(down),
-              seen["scale"] as? Double == 1, seen["offsetX"] as? Double == 0, seen["offsetY"] as? Double == 0
-        else { throw Outcome.obscured }
+        let sight = try sight(handle)
+        guard let quad = (quads as? [[Double]])?.first, quad.count == 8, quad.allSatisfy(\.isFinite) else { throw Outcome.obscured }
         let xs = stride(from: 0, to: 8, by: 2).map { quad[$0] }, ys = stride(from: 1, to: 8, by: 2).map { quad[$0] }
         let centre = ((xs.reduce(0, +) / 4).rounded(), (ys.reduce(0, +) / 4).rounded())
         // The point must be a real spot inside the window's page area.
         guard xs.max()! - xs.min()! >= 1, ys.max()! - ys.min()! >= 1, centre.0 >= 0, centre.1 >= 0,
-              centre.0 < min(width, 100_000), centre.1 < min(height, 100_000) else { throw Outcome.obscured }
+              centre.0 < min(sight.width, 100_000), centre.1 < min(sight.height, 100_000) else { throw Outcome.obscured }
         let x = Int(centre.0), y = Int(centre.1)
         // It must also belong to the chosen element, not to something drawn over it. Chrome hit-tests in page
         // coordinates (measured on Chrome 159: a window-relative point misses once the page is scrolled).
-        let spot: Fields = ["x": Int((centre.0 + left).rounded()), "y": Int((centre.1 + down).rounded())]
+        let spot: Fields = ["x": Int((centre.0 + sight.left).rounded()), "y": Int((centre.1 + sight.down).rounded())]
         let within = try describe(element.backend, handle, deep: true)
         guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
               within.inside.contains(top) else { throw Outcome.obscured }
         guard !within.opens.contains(top) else { throw Outcome.opensTab }
+        return try strike(handle, x, y)
+    }
+
+    // A click at a pixel of the latest picture, for what a page draws and `observe` cannot list.
+    private func point(_ token: String, _ across: String, _ downward: String) throws -> [String] {
+        let (_, handle) = try held(token)
+        guard let x = canonicalID(across), let y = canonicalID(downward), x <= 99_999, y <= 99_999 else { throw Outcome.arguments }
+        guard let view = handle.view else { throw Outcome.stale }
+        guard x < view.width, y < view.height else { throw Outcome.arguments }
+        begin()
+        _ = try prove(handle)
+        // The window must still show the part of the page, and the document, that the picture shows.
+        let sight = try sight(handle)
+        guard sight == view.sight else { throw Outcome.stale }
+        let nodes = try tree(handle)
+        guard root(nodes) == view.root else { throw Outcome.stale }
+        // The display's scale is the only thing between the two sizes. In a page zoomed in Chrome it was never
+        // measured that the hit test and the click mean the same spot, so that is refused.
+        guard sight.zoom == 1 else { throw Outcome.obscured }
+        // (An absurd page size, zero included, gives a scale outside the range.)
+        let scale = Double(view.width) / sight.width
+        guard (0.5...4).contains(scale), abs(Double(view.height) - sight.height * scale) < 1 else { throw Outcome.obscured }
+        let left = ((Double(x) + 0.5) / scale).rounded(.down), top = ((Double(y) + 0.5) / scale).rounded(.down)
+        // The display may round the last row up. Across that cannot be: the scale comes from the widths.
+        guard top < sight.height else { throw Outcome.obscured }
+        let spot: Fields = ["x": Int((left + sight.left).rounded()), "y": Int((top + sight.down).rounded())]
+        guard let hit = try? link.call(.hit, spot, on: handle.channel, until: deadline),
+              let backend = hit["backendNodeId"] as? Int else { throw Outcome.obscured }
+        // A click reaches into frames, and what is in one is another document, perhaps another site's.
+        guard hit["frameId"] as? String == handle.target else { throw Outcome.inFrame }
+        // Nothing around the spot may open a tab. What is hit is whatever is drawn there, so every step up may be the
+        // control that takes the click; a label or an image map passes it to a control that is somewhere else.
+        guard var current = nodes.first(where: { $0["backendDOMNodeId"] as? Int == backend }) else { throw Outcome.opensTab }
+        var byID = [String: Fields]()
+        for node in nodes { if let id = node["nodeId"] as? String, byID[id] == nil { byID[id] = node } }
+        for depth in 0... {
+            if let backend = current["backendDOMNodeId"] as? Int {
+                let (name, attributes, _, _) = try describe(backend, handle)
+                guard !frameOwners.contains(name) else { throw Outcome.inFrame }
+                guard name != "LABEL", attributes["usemap"] == nil, !opensTab(name, attributes, control: true)
+                else { throw Outcome.opensTab }
+            }
+            // A walk that does not reach the top of the page proves nothing, so it refuses.
+            guard let parent = current["parentId"] as? String else {
+                guard current["backendDOMNodeId"] as? Int == view.root else { throw Outcome.opensTab }
+                break
+            }
+            guard depth < 256, let next = byID[parent] else { throw Outcome.opensTab }
+            current = next
+        }
+        return try strike(handle, Int(left), Int(top))
+    }
+
+    private func strike(_ handle: Handle, _ x: Int, _ y: Int) throws -> [String] {
         try send(handle) {
             for (kind, button, count) in [("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 1)] {
                 _ = try self.link.call(.mouse, ["type": kind, "x": x, "y": y, "button": button, "clickCount": count],
