@@ -20,6 +20,8 @@ in between, and checks that each is a PNG file only this user can read, that a f
 refuses the picture, and, at the end, that the session removed its pictures. It never opens or prints a picture.
 It also clicks at points of a picture (`point`): on a canvas, where the page must list the click at the expected
 place, also when scrolled; and on two frames and a new-tab link, which must be refused without a click arriving.
+Then it takes the page's sandboxed frame (`frame`) and clicks, types, presses a key and clicks at points in it; the
+page lists what arrived. The half of the frame that the page covers, and a filled password field in it, must refuse.
 """
 import atexit, os, re, stat, statistics, subprocess, sys, time
 
@@ -135,12 +137,62 @@ def points(tab):
     return f'points: 4 of 4 arrived where the picture shows them (ms {[round(ms) for ms in took]}), one scrolled by {down}; frames, new-tab link and an outdated picture refused'
 
 
+def frames(tab):
+    """Works in the canvas page's sandboxed frame, which sits at 900,400; answers a line of evidence."""
+    took, refused, site = [], [], f'http://127.0.0.1:{port}/'
+
+    def sent(line, want):
+        """A command whose effect the page must list, in the words the frame reported."""
+        took.append(must(line)[1])
+        for _ in range(20):
+            lines = must(f'observe {tab}')[0]
+            if any(re.fullmatch(f'text "board {want}"', text) for text in lines):
+                return
+            time.sleep(0.05)
+        sys.exit(f'frame: {line.split(" ")[0]}: "{want}" did not arrive')
+
+    def refuse(line, want):
+        answer = run(line)[0][-1].split(' ')[-1]
+        if answer != want:
+            sys.exit(f'frame: {line.split(" ")[0]}: {answer} (wanted {want})')
+        refused.append(want)
+
+    def shot():
+        size = re.match(r'PICTURE (\d+) (\d+) ', must(f'picture {tab}')[0][0])
+        wide, high = map(int, listed(must(f'observe {tab}')[0], r'page (\d+)x(\d+)'))
+        if wide < 1220 or high < 620:
+            sys.exit('frame: the Chrome window is too small for the canvas page')
+        scale = int(size.group(1)) / wide
+        return lambda x, y: f'point {inner} {int((900 + x) * scale)} {int((400 + y) * scale)}'
+
+    if must(f'observe {tab}')[0].count(f'frame "{site}"') != 1:
+        sys.exit('frame: the page does not list its frame')
+    inner = re.search(r'h\d+', must(f'frame {tab} {site}')[0][0]).group(0)
+    listing = must(f'observe {inner}')[0]
+    sent(f'click {inner} {control(listing, "Go")}', r'click go at \d+,\d+ scrolled 0')
+    sent(f'type {inner} {control(listing, "Board note")} first', 'note first')
+    sent(f'type {inner} {control(listing, "Board note")} second', 'note second')
+    sent(f'key {inner} ArrowLeft', 'key ArrowLeft')
+    refuse(f'click {inner} {control(listing, "Elsewhere")}', 'OPENS_TAB')
+    at = shot()
+    sent(at(60, 120), 'click field at 60,120 scrolled 0')
+    refuse(at(200, 120), 'OBSCURED')
+    sent(f'click {inner} {control(listing, "Low")}', r'click low at \d+,\d+ scrolled [1-9]\d*')
+    refuse(at(60, 120), 'STALE')
+    refuse(f'click {inner} {control(listing, "Board password")}', 'OBSCURED')  # scrolled back into view, under the cover
+    must(f'click {inner} {control(listing, "Fill board")}')
+    refuse(f'picture {tab}', 'PROTECTED_FIELD')
+    must(f'close {inner}')
+    must(f'picture {tab}')
+    return f'frame: {len(took)} of {len(took)} inputs arrived (ms {[round(ms) for ms in took]}); refused as they must be: {refused}'
+
+
 first = session.stdout.readline().strip()
 if first != 'READY':
     sys.exit('session: ' + first)
 time.sleep(1)  # whoever answered Chrome's window may be handing focus back
 before = front()
-pictures, pictured, pointed = [], '', ''
+pictures, pictured, pointed, framed = [], '', '', ''
 if 'picture' in modes:
     canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
     for _ in range(40):
@@ -165,6 +217,7 @@ if 'picture' in modes:
             must(f'click {canvas} {control(listing, "Add one")}')
             must(f'key {canvas} ArrowLeft')
             time.sleep(1)
+    framed = frames(canvas)
     pointed = points(canvas)
     # (Two more pictures were taken there; the session keeps eight, and this list only the two checked above.)
     must(f'click {canvas} {control(listing, "Fill code")}')
@@ -237,5 +290,6 @@ print('commands answered: 21 of 21; frontmost application changed during', chang
 if pictured:
     print(pictured)
     print(pointed)
+    print(framed)
 if verdict:
     print(verdict)

@@ -14,10 +14,14 @@ body { height: 4000px }
 <p id="pad"></p>
 <p id="last"></p>
 <p id="framed"></p>
+<p id="told"></p>
 <canvas class="spot" id="plain" style="left: 20px"></canvas>
 <iframe class="spot" src="inner.html" style="left: 240px"></iframe>
 <iframe class="spot" id="elsewhere" style="left: 460px"></iframe>
 <a href="../more/" target="_blank"><canvas class="spot" style="left: 680px"></canvas></a>
+<!-- A frame to take: sandboxed, so Chrome runs it apart from the page. Something covers its right half. -->
+<iframe class="spot" src="board.html" sandbox="allow-scripts" style="left: 900px; width: 300px; height: 200px"></iframe>
+<div class="spot" style="left: 1050px; width: 150px; height: 200px; background: #0008"></div>
 <script>
 // Everything a picture has to show is drawn, not listed: frames, timer ticks, clicks and keys.
 let frames = 0, ticks = 0, clicks = 0, keys = '';
@@ -45,6 +49,7 @@ document.getElementById('elsewhere').src = 'http://localhost:' + location.port +
 document.getElementById('plain').onclick = event => { pads++; list('pad', 'pad ' + pads + ' at ' + event.offsetX + ',' + event.offsetY); };
 document.addEventListener('click', event => list('last', 'last ' + event.clientX + ',' + event.clientY + ' scrolled ' + Math.round(scrollY)));
 addEventListener('message', event => { if (event.data === 'glide frame clicked') { framed++; list('framed', 'framed ' + framed); } });
+addEventListener('message', event => { if (String(event.data).startsWith('glide board ')) list('told', event.data.slice(6)); });
 addEventListener('resize', size);
-size(); list('pad', 'pad 0'); list('last', 'last none'); list('framed', 'framed 0');
+size(); list('pad', 'pad 0'); list('last', 'last none'); list('framed', 'framed 0'); list('told', 'board none');
 </script>

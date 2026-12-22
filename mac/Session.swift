@@ -22,6 +22,8 @@ enum Method: String, CaseIterable {
     case dialog = "Page.handleJavaScriptDialog"
     case layout = "Page.getLayoutMetrics"
     case capture = "Page.captureScreenshot"
+    case owner = "DOM.getFrameOwner"
+    case box = "DOM.getBoxModel"
 }
 
 typealias Fields = [String: Any]
@@ -38,6 +40,12 @@ struct Origin: Equatable {
         self.scheme = scheme
         self.host = host
         port = parts.port ?? (scheme == "https" ? 443 : 80)
+    }
+
+    // The address that names this site.
+    var address: String {
+        "\(scheme)://\(host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host)"
+            + (port == (scheme == "https" ? 443 : 80) ? "/" : ":\(port)/")
     }
 }
 
@@ -388,6 +396,8 @@ final class Session {
         let channel: String
         let origin: Origin
         let owned: Bool
+        // For a frame taken with `frame`: the handle of the tab it sits in.
+        var tab: Int?
         var elements = [Element]()
         var view: View?
     }
@@ -398,18 +408,24 @@ final class Session {
         let zoom: Double?
     }
 
-    // What the latest stored picture shows: its size, the part of the page, and the document (its root node).
+    // What the latest stored picture shows: its size, the part of the page, and the document (its root node). A
+    // frame's is about the picture of its tab, counts only while that is the tab's latest one, and has the frame's
+    // place in the window as well.
     private struct View {
         let path: String
         let width, height: Int
         let sight: Sight
         let root: Int
+        let corner: [Double]
     }
 
+    // A tab, or a frame that Chrome runs apart from the page it is in (another site's, or a sandboxed one).
     private struct Tab {
         let id: String
         let url: String
-        let opener: String?
+        let page: Bool
+        let parent: String?
+        let openers: [String]
     }
 
     private let link: Link
@@ -529,6 +545,7 @@ final class Session {
         }
         do {
             guard (try? desk.identity()) == chrome else { throw Outcome.identity }
+            for id in handles.keys where handles[id]?.tab != nil { try release(id) }
             for handle in handles.values {
                 link.leaving = handle.owned ? handle.channel : nil
                 do {
@@ -552,7 +569,7 @@ final class Session {
         case ("hold", 2):
             let origin = try sessionAddress(fields[1], debugPort: debugPort)
             guard handles.count < 8 else { throw Outcome.arguments }
-            let found = try tabs().filter { $0.url.utf8.elementsEqual(fields[1].utf8) }
+            let found = try tabs().filter { $0.page && $0.url.utf8.elementsEqual(fields[1].utf8) }
             guard let tab = found.first else { throw Outcome.notFound }
             guard found.count == 1 else { throw Outcome.ambiguous }
             guard !handles.values.contains(where: { $0.target == tab.id }) else { throw Outcome.arguments }
@@ -563,12 +580,23 @@ final class Session {
             // The new tab must be told apart from the ones that exist, so those are read first.
             _ = try tabs()
             return ["OPENED h\(try create(fields[1], origin))"]
+        case ("frame", 3):
+            let (id, tab) = try held(fields[1])
+            let origin = try sessionAddress(fields[2], debugPort: debugPort)
+            guard URLComponents(string: fields[2])?.path == "/", tab.tab == nil, handles.count < 8 else { throw Outcome.arguments }
+            let found = try prove(tab).filter { $0.parent == tab.target && Origin($0.url) == origin }
+            guard let frame = found.first else { throw Outcome.notFound }
+            guard found.count == 1 else { throw Outcome.ambiguous }
+            guard !handles.values.contains(where: { $0.target == frame.id }) else { throw Outcome.arguments }
+            return ["FRAMED h\(try adopt(frame.id, origin, owned: false, tab: id))"]
         case ("observe", 2):
             let (id, handle) = try held(fields[1])
-            _ = try prove(handle)
+            // Frames directly in a tab's page, by site only: the operator decides which one to take.
+            let frames = try prove(handle).filter { handle.tab == nil && $0.parent == handle.target }
+                .compactMap { Origin($0.url)?.address }.sorted().prefix(20).map { "frame \(quoted($0))" }
             let (lines, elements) = try outline(try tree(handle)) { protected(try self.describe($0, handle).attributes) }
             handles[id]?.elements = elements
-            return lines
+            return frames + lines
         case ("picture", 2): return [try picture(fields[1])]
         case ("point", 4): return try point(fields[1], fields[2], fields[3])
         case ("click", 3): return try click(fields[1], fields[2])
@@ -581,6 +609,11 @@ final class Session {
             return ["PRESSED"]
         case ("close", 2):
             let (id, handle) = try held(fields[1])
+            guard handle.tab == nil else {
+                try release(id)
+                return ["RELEASED"]
+            }
+            for (frame, inner) in handles where inner.tab == id { try release(frame) }
             link.leaving = handle.owned ? handle.channel : nil
             defer { link.leaving = nil }
             if handle.owned {
@@ -594,26 +627,50 @@ final class Session {
         }
     }
 
+    // Lets go of a frame. It may be gone already, with its page, so only a lost connection counts as a failure.
+    private func release(_ id: Int) throws {
+        guard let handle = handles.removeValue(forKey: id) else { return }
+        link.managed.remove(handle.channel)
+        do { _ = try link.call(.detach, ["sessionId": handle.channel], until: deadline) } catch Outcome.identity {
+            throw Outcome.identity
+        } catch {}
+    }
+
     // A picture of the tab's page area, stored by the desk. It is a read: nothing is sent to the page. Nothing is
-    // stored unless the tab is on its origin and shows no protected value, both before and after the capture.
+    // stored unless the tab is on its origin and shows no protected value, both before and after the capture. The
+    // same goes for the frames taken in it.
     private func picture(_ token: String) throws -> String {
         let (id, handle) = try held(token)
-        // Answers what the window shows, or nil when that cannot be told: then the picture is only to look at.
-        func clear() throws -> (Sight, Int)? {
-            _ = try prove(handle)
-            let nodes = try tree(handle)
+        guard handle.tab == nil else { throw Outcome.arguments }
+        let shown = [id] + handles.keys.filter { handles[$0]?.tab == id }.sorted()
+        // Answers what the window shows of the page and of each frame, without those of which that cannot be told:
+        // for them the picture is only to look at.
+        func clear() throws -> [Int: (Sight, Int, [Double])] {
+            let all = try prove(handle)
+            var seen = [Int: (Sight, Int, [Double])]()
+            for id in shown {
+                guard let part = handles[id] else { continue }
+                // A frame that is gone is not in the picture; one that now shows another site is not read.
+                if id != shown[0] { do { try check(part, all) } catch Outcome.gone { continue } }
+                seen[id] = try look(part)
+            }
+            return seen
+        }
+        func look(_ part: Handle) throws -> (Sight, Int, [Double])? {
+            let nodes = try tree(part)
             let hides = try guarded(nodes) { backend in
-                guard let node = try self.link.call(.describe, ["backendNodeId": backend], on: handle.channel,
+                guard let node = try self.link.call(.describe, ["backendNodeId": backend], on: part.channel,
                                                     until: self.deadline)["node"] as? Fields else { throw Outcome.incomplete }
                 return protected(attributes(node))
             }
             guard !hides else { throw Outcome.protectedField }
             do {
-                let sight = try sight(handle)
-                return root(nodes).map { (sight, $0) }
-            } catch Outcome.identity {
-                throw Outcome.identity  // Nothing is stored for a Chrome that is gone.
-            } catch { return nil }
+                let sight = try sight(part), corner = part.tab == nil ? nil : try place(part, sight, in: handle)
+                return root(nodes).map { (sight, $0, corner.map { [$0.left, $0.top] } ?? []) }
+            } catch {
+                guard !link.closed else { throw Outcome.identity }  // Nothing is stored for a Chrome that is gone.
+                return nil
+            }
         }
         let first = try clear()
         // The capture gets 5 s of the command's time, and the second look keeps the rest.
@@ -627,9 +684,11 @@ final class Session {
         let last = try clear()
         let path = try desk.keep(data)
         // A point can be clicked only on a picture during which the page neither scrolled, resized nor changed document.
-        handles[id]?.view = nil
-        if let first, let last, first == last {
-            handles[id]?.view = View(path: path, width: size.width, height: size.height, sight: last.0, root: last.1)
+        for id in shown {
+            handles[id]?.view = nil
+            guard let before = first[id], let after = last[id], before == after else { continue }
+            handles[id]?.view = View(path: path, width: size.width, height: size.height, sight: after.0, root: after.1,
+                                     corner: after.2)
         }
         // The oldest goes only once the new one is stored.
         pictures.append(path)
@@ -652,11 +711,12 @@ final class Session {
         let start = start ?? desk.now()
         guard let list = try link.call(.targets, until: deadline)["targetInfos"] as? [Fields] else { throw Outcome.incomplete }
         let all: [Tab] = list.compactMap {
-            guard $0["type"] as? String == "page", let id = $0["targetId"] as? String,
-                  let url = $0["url"] as? String else { return nil }
-            return Tab(id: id, url: url, opener: $0["openerId"] as? String)
+            guard let type = $0["type"] as? String, type == "page" || type == "iframe",
+                  let id = $0["targetId"] as? String, let url = $0["url"] as? String else { return nil }
+            return Tab(id: id, url: url, page: type == "page", parent: type == "page" ? nil : $0["parentFrameId"] as? String,
+                       openers: [$0["openerId"], $0["openerFrameId"]].compactMap { $0 as? String })
         }
-        try settle(all, at: start)
+        try settle(all.filter(\.page), at: start)
         return all
     }
 
@@ -670,7 +730,7 @@ final class Session {
         known.formUnion(fresh.map(\.id))
         let live = Set(watched.filter { start <= $0.value + 0.1 }.keys)
         guard !live.isEmpty else { return }
-        let mine = fresh.filter { $0.opener.map(live.contains) == true }
+        let mine = fresh.filter { $0.openers.contains(where: live.contains) }
         let forward = desk.front() == chrome.pid && before != chrome.pid
         guard !mine.isEmpty || forward else { return }
         var note = "FOCUS NOT_ATTRIBUTED"
@@ -727,12 +787,20 @@ final class Session {
         return all
     }
 
+    // The same for a frame, which must also still sit in its tab, itself on its own origin.
     private func check(_ handle: Handle, _ all: [Tab]) throws {
-        guard let tab = all.first(where: { $0.id == handle.target }) else { throw Outcome.gone }
+        var parent: String?
+        if let id = handle.tab {
+            guard let outer = handles[id] else { throw Outcome.gone }
+            try check(outer, all)
+            parent = outer.target
+        }
+        guard let tab = all.first(where: { $0.id == handle.target && $0.page == (parent == nil) && $0.parent == parent })
+        else { throw Outcome.gone }
         guard Origin(tab.url) == handle.origin else { throw Outcome.leftSite }
     }
 
-    private func adopt(_ target: String, _ origin: Origin, owned: Bool) throws -> Int {
+    private func adopt(_ target: String, _ origin: Origin, owned: Bool, tab: Int? = nil) throws -> Int {
         var channel: String?
         do {
             channel = try link.call(.attach, ["targetId": target, "flatten": true], until: deadline)["sessionId"] as? String
@@ -742,7 +810,7 @@ final class Session {
             _ = try link.call(.pageEvents, on: channel, until: deadline)
             _ = try link.call(.interceptFiles, ["enabled": true], on: channel, until: deadline)
             issued += 1
-            handles[issued] = Handle(target: target, channel: channel, origin: origin, owned: owned)
+            handles[issued] = Handle(target: target, channel: channel, origin: origin, owned: owned, tab: tab)
             return issued
         } catch {
             // The command's time may be what ran out, and the tab must not be left behind.
@@ -790,6 +858,35 @@ final class Session {
         let place = (across - sight.left, downward - sight.down)
         guard place.0 < sight.width, place.1 < sight.height else { throw Outcome.obscured }
         return (["x": Int(across), "y": Int(downward)], place.0, place.1)
+    }
+
+    // Where the frame's own page area begins in its tab's window, and the element that holds it. Only for a frame
+    // drawn upright and at its own size: a turned, mirrored or scaled one shows its content somewhere else.
+    private func place(_ frame: Handle, _ inner: Sight, in tab: Handle) throws -> (left: Double, top: Double, owner: Int) {
+        guard inner.zoom == 1,
+              let owner = (try? link.call(.owner, ["frameId": frame.target], on: tab.channel, until: deadline))?["backendNodeId"] as? Int,
+              let model = (try? link.call(.box, ["backendNodeId": owner], on: tab.channel, until: deadline))?["model"] as? Fields,
+              let box = model["content"] as? [Double], box.count == 8,
+              [(0, 6), (2, 4), (1, 3), (5, 7)].allSatisfy({ abs(box[$0.0] - box[$0.1]) < 0.01 }),
+              abs(box[2] - box[0] - inner.width) < 1, abs(box[5] - box[1] - inner.height) < 1 else { throw Outcome.obscured }
+        return (box[0], box[1], owner)
+    }
+
+    // The page must show the frame itself at that place of the frame, with nothing drawn over it. The page is
+    // hit-tested at whole pixels only, so every whole pixel around the place counts.
+    private func uncovered(_ frame: Handle, _ inner: Sight, _ x: Double, _ y: Double) throws {
+        guard let tab = frame.tab.flatMap({ handles[$0] }) else { return }
+        let (left, top, owner) = try place(frame, inner, in: tab), sight = try sight(tab)
+        let across = left + x, downward = top + y
+        guard sight.zoom == 1, across >= 0, downward >= 0, across < min(sight.width, 100_000),
+              downward < min(sight.height, 100_000) else { throw Outcome.obscured }
+        func whole(_ place: Double) -> Set<Int> { [Int(place.rounded(.down)), Int(place.rounded(.up))] }
+        for column in whole(across + sight.left) {
+            for row in whole(downward + sight.down) {
+                let hit = try? link.call(.hit, ["x": column, "y": row], on: tab.channel, until: deadline)
+                guard hit?["backendNodeId"] as? Int == owner, hit?["frameId"] as? String == tab.target else { throw Outcome.obscured }
+            }
+        }
     }
 
     private func topmost(_ node: Fields) -> Bool { node["parentId"] == nil || node["parentId"] is NSNull }
@@ -861,7 +958,9 @@ final class Session {
                 if opensTab(name, attributes, control: depth == 0) {
                     let address = (current["properties"] as? [Fields] ?? []).first { $0["name"] as? String == "url" }
                         .flatMap { ($0["value"] as? Fields)?["value"] as? String }
-                    guard ["A", "AREA"].contains(name), let address, address.utf8.count <= 2048, Origin(address) == handle.origin,
+                    // (From a frame nothing is opened: the page may have forbidden the frame to open tabs.)
+                    guard handle.tab == nil, ["A", "AREA"].contains(name), let address, address.utf8.count <= 2048,
+                          Origin(address) == handle.origin,
                           address.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }),
                           handles.count < 8 else { throw Outcome.opensTab }
                     return ["OPENED h\(try create(address, handle.origin))"]
@@ -889,21 +988,24 @@ final class Session {
         guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
               within.inside.contains(top) else { throw Outcome.obscured }
         guard !within.opens.contains(top) else { throw Outcome.opensTab }
+        try uncovered(handle, sight, x, y)
         return try strike(handle, x, y)
     }
 
-    // A click at a pixel of the latest picture, for what a page draws and `observe` cannot list.
+    // A click at a pixel of the latest picture, for what a page draws and `observe` cannot list. For a frame it is a
+    // pixel of the tab's picture that shows the frame.
     private func point(_ token: String, _ across: String, _ downward: String) throws -> [String] {
         let (_, handle) = try held(token)
         guard let x = canonicalID(across), let y = canonicalID(downward), x <= 99_999, y <= 99_999 else { throw Outcome.arguments }
-        guard let view = handle.view else { throw Outcome.stale }
+        let tab = handle.tab.flatMap { handles[$0] } ?? handle
+        guard let view = tab.view, let own = handle.view, own.path == view.path else { throw Outcome.stale }
         guard x < view.width, y < view.height else { throw Outcome.arguments }
         begin()
         _ = try prove(handle)
         // The window must still show the part of the page, and the document, that the picture shows.
-        let sight = try sight(handle)
+        var sight = try sight(tab)
         guard sight == view.sight else { throw Outcome.stale }
-        let nodes = try tree(handle)
+        var nodes = try tree(tab)
         guard root(nodes) == view.root else { throw Outcome.stale }
         // The display's scale is the only thing between the two sizes. In a page zoomed in Chrome it was never
         // measured that the hit test and the click mean the same spot, so that is refused.
@@ -911,7 +1013,15 @@ final class Session {
         // (An absurd page size, zero included, gives a scale outside the range.)
         let scale = Double(view.width) / sight.width
         guard (0.5...4).contains(scale), abs(Double(view.height) - sight.height * scale) < 1 else { throw Outcome.obscured }
-        let left = ((Double(x) + 0.5) / scale).rounded(.down), top = ((Double(y) + 0.5) / scale).rounded(.down)
+        var left = ((Double(x) + 0.5) / scale).rounded(.down), top = ((Double(y) + 0.5) / scale).rounded(.down)
+        if handle.tab != nil {
+            sight = try self.sight(handle)
+            nodes = try tree(handle)
+            let corner = try place(handle, sight, in: tab)
+            guard sight == own.sight, root(nodes) == own.root, [corner.left, corner.top] == own.corner else { throw Outcome.stale }
+            (left, top) = (left - corner.left, top - corner.top)
+            guard left >= 0, top >= 0 else { throw Outcome.obscured }
+        }
         let (spot, across, downward) = try spot(left, top, sight)
         guard let hit = try? link.call(.hit, spot, on: handle.channel, until: deadline),
               let backend = hit["backendNodeId"] as? Int else { throw Outcome.obscured }
@@ -931,12 +1041,13 @@ final class Session {
             }
             // A walk that does not reach the top of the page proves nothing, so it refuses.
             if topmost(current) {
-                guard current["backendDOMNodeId"] as? Int == view.root else { throw Outcome.opensTab }
+                guard current["backendDOMNodeId"] as? Int == own.root else { throw Outcome.opensTab }
                 break
             }
             guard depth < 256, let next = (current["parentId"] as? String).flatMap({ byID[$0] }) else { throw Outcome.opensTab }
             current = next
         }
+        try uncovered(handle, sight, across, downward)
         return try strike(handle, across, downward)
     }
 
@@ -993,13 +1104,20 @@ final class Session {
     // earlier step caused, against the earlier value, so this one is never carried over from an older command.
     private func begin() { before = desk.front() }
 
+    // A window opened from a frame may name the frame or its tab as the one that opened it.
+    private func watch(_ handle: Handle) {
+        for target in [handle.target, handle.tab.flatMap { handles[$0]?.target }].compactMap({ $0 }) {
+            watched[target] = desk.now() + 0.4
+        }
+    }
+
     // One exchange that runs page script before the input (scrolling, focusing). The tab is proved as the last
     // exchange before it, and whether or not it succeeds, the window check and the proof follow at once, before
     // anything else is read or sent.
     private func scripted<T>(_ handle: Handle, _ exchange: () throws -> T) throws -> Result<T, Error> {
         _ = try prove(handle)
         let result = Result { try exchange() }
-        watched[handle.target] = desk.now() + 0.4
+        watch(handle)
         if case .failure(let error) = result, (error as? Outcome) == .identity { throw error }
         // The check must not be lost because the exchange used up the command's time; the rest of the command
         // gets no extra time.
@@ -1015,7 +1133,7 @@ final class Session {
     private func send(_ handle: Handle, _ input: () throws -> Void) throws {
         _ = try prove(handle)
         let sent = Result { try input() }
-        watched[handle.target] = desk.now() + 0.4
+        watch(handle)
         if case .failure(let error) = sent, (error as? Outcome) == .identity { throw error }
         deadline = max(deadline, desk.now() + 2)
         _ = try tabs()
