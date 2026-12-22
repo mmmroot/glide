@@ -335,10 +335,17 @@ func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> (lines: 
 // or not, and what cannot be looked up counts as protected: a value without a node to ask about, more values than
 // are asked about, a tree too large.
 func guarded(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> Bool {
+    // Anything but no value or an empty text is a value, also one in a shape that is not understood.
+    func valued(_ node: Fields) -> Bool {
+        guard let raw = node["value"], !(raw is NSNull) else { return false }
+        guard let fields = raw as? Fields else { return true }
+        guard let inner = fields["value"], !(inner is NSNull) else { return false }
+        return (inner as? String)?.isEmpty != true
+    }
     guard nodes.count <= 20_000 else { return true }
     var asked = 0
     for node in nodes {
-        guard !text(node, "value").isEmpty else { continue }
+        guard valued(node) else { continue }
         asked += 1
         guard asked <= 40, let backend = node["backendDOMNodeId"] as? Int else { return true }
         if try secret(backend) { return true }
