@@ -250,7 +250,9 @@ def scripts(tab):
     answers(f'read {tab} store.count', 'VALUE 3')
     inner = re.search(r'h\d+', must(f'frame {tab} http://127.0.0.1:{port}/')[0][0]).group(0)
     answers(f'read {inner} [location.pathname, origin, top === self]', 'VALUE ["/canvas/board.html","null",false]')
-    answers(f'read {inner} top.document.title', next(line for line in run(f'read {inner} top.document.title')[0]))
+    lines = run(f'read {inner} top.document.title')[0]
+    if not lines[0].startswith('ERROR "SecurityError:') or not lines[-1].endswith(' SCRIPT_FAILED'):
+        sys.exit(f'the frame reads the page around it: {lines}')
     answers(f'script {inner} document.title = "changed"', 'VALUE "changed"')
     run(f'close {inner}')
     # A script that leads the page to another site: it ran, and its answer is not shown.

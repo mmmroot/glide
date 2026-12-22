@@ -263,6 +263,7 @@ func sessionChecks() throws {
     // Page text is one bounded, framed line.
     expect(quoted("a\"b\\") == #""a\"b\\""#)
     expect(quoted("a\nb\u{2028}c\u{2029}d\u{200B}e\u{7}f") == "\"a b c d e f\"")
+    expect(quoted("a" + String(repeating: "\u{301}", count: 5000)).unicodeScalars.count == 122)
     expect(quoted(String(repeating: "é", count: 200)) == "\"" + String(repeating: "é", count: 120) + "\"")
     expect(protected(["type": "PASSWORD"]) && protected(["autocomplete": "section-a Current-Password"]))
     expect(protected(["autocomplete": "one-time-code"]) && protected(["autocomplete": "billing CC-number"]))
@@ -2715,6 +2716,16 @@ func scriptChecks() {
     expect(long(19_998)?.count == 1 && long(19_998)?[0].count == 20_006)
     expect(long(19_999) == ["VALUE \"" + String(repeating: "x", count: 19_999), "TRUNCATED"])
     expect(long(4000, "\u{200B}")?.last == "TRUNCATED" && long(4000, "\u{200B}")?[0].count == 20_006 && long(3000, "\u{200B}")?.count == 1)
+    expect(long(100_000, "\u{301}")?.last == "TRUNCATED" && long(100_000, "\u{301}")?[0].unicodeScalars.count == 20_006)
+    // However deep a page nests its answer, also through text that is itself JSON, the look for secrets stays shallow.
+    func boxed(_ levels: Int, _ inside: Any) -> Any { (0..<levels).reduce(inside) { value, _ in [value] } }
+    expect(shown(["value": boxed(100, 1)]) == ["VALUE " + String(repeating: "[", count: 100) + "1" + String(repeating: "]", count: 100)])
+    expect(shown(["value": boxed(101, 1)]) == ["VALUE " + String(repeating: "[", count: 100) + "\"protected\"" + String(repeating: "]", count: 100)])
+    expect(shown(["value": (0..<101).reduce(1 as Any) { value, _ in ["a": value] }])?[0].contains("{\"a\":\"protected\"}") == true)
+    let layers = (0..<4).reduce("1") { text, _ in
+        String(decoding: try! JSONSerialization.data(withJSONObject: boxed(60, text)), as: UTF8.self)
+    }
+    expect(shown(["value": layers])?[0].contains("protected") == true)
     expect(long((4 << 20) - 1) == nil && long((4 << 20) - 2)?.last == "TRUNCATED")
 
     // What its own name, or its shape, says is a secret.
