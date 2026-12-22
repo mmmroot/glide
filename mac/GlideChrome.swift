@@ -54,8 +54,19 @@ private struct Chrome {
     static func running(accessibility: Bool = true) throws -> Chrome {
         guard !accessibility || AXIsProcessTrusted() else { throw Outcome.permission }
         let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
-        guard candidates.count == 1, let app = candidates.first, !app.isTerminated,
-              let launch = app.launchDate, let bundle = app.bundleURL?.resolvingSymlinksInPath(),
+        guard candidates.count == 1, let app = candidates.first else { throw Outcome.identity }
+        return try genuine(app)
+    }
+
+    // The session's re-check: the instance validated at the start must still be running, at the same path and with
+    // the same signature. Other processes with Chrome's bundle id are not looked at.
+    func stillRunning() throws {
+        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+        _ = try Chrome.genuine(validatedInstance(among: candidates, matches))
+    }
+
+    private static func genuine(_ app: NSRunningApplication) throws -> Chrome {
+        guard !app.isTerminated, let launch = app.launchDate, let bundle = app.bundleURL?.resolvingSymlinksInPath(),
               bundle.path == "/Applications/Google Chrome.app" else { throw Outcome.identity }
         let flags = SecCSFlags()
         var code: SecCode?
@@ -236,10 +247,32 @@ private func say(_ lines: [String]) -> Bool {
     (try? FileHandle.standardOutput.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))) != nil
 }
 
+// A lookup of a running application, tried again for a quarter of a second when macOS answers that there is none.
+private func briefly<T>(_ check: () throws -> T) throws -> T {
+    try retrying(until: ProcessInfo.processInfo.systemUptime + 0.25, now: { ProcessInfo.processInfo.systemUptime },
+                 turn: { Thread.sleep(forTimeInterval: 0.002) }, check)
+}
+
+private final class Answer<T>: @unchecked Sendable { var value: T? }
+
+// AppKit's answers about other applications are current only on the main thread while its run loop runs. Measured:
+// read from the session's thread, the frontmost application never changed for the life of the process. So every
+// such question is put on the main run loop, which runs for the whole session (see `sessionBesideRunLoop`).
+private func onMainLoop<T>(_ ask: @escaping () -> T) -> T? {
+    let answer = Answer<T>(), done = DispatchSemaphore(value: 0)
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+        answer.value = ask()
+        done.signal()
+    }
+    CFRunLoopWakeUp(CFRunLoopGetMain())
+    return done.wait(timeout: .now() + 1) == .success ? answer.value : nil
+}
+
 private func runSession() throws {
     alarm(0)
     signal(SIGPIPE, SIG_IGN)
-    let chrome = try Chrome.running(accessibility: false)
+    guard let found = onMainLoop({ Result { try Chrome.running(accessibility: false) } }) else { throw Outcome.identity }
+    let chrome = try found.get()
     let identity = ProcessIdentity(pid: chrome.pid, launch: chrome.launch, bundle: chrome.bundle)
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     let endpoint = try debugEndpoint(ownedSmallFile(home + "/Library/Application Support/Google/Chrome/DevToolsActivePort"))
@@ -248,18 +281,20 @@ private func runSession() throws {
     defer { socket.stop() }
     let desk = Desk(
         identity: {
-            let now = try Chrome.running(accessibility: false)
-            guard chrome.matches(now.application) else { throw Outcome.identity }
+            try briefly {
+                guard let still = onMainLoop({ Result { try chrome.stillRunning() } }) else { throw Outcome.identity }
+                try still.get()
+            }
             return identity
         },
-        front: {
-            // The workspace learns of app switches through the main run loop, which nothing else here services.
-            // Measured: without this line the answer never changes for the life of the process.
-            let stop = ProcessInfo.processInfo.systemUptime + 0.02
-            while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource, ProcessInfo.processInfo.systemUptime < stop {}
-            return NSWorkspace.shared.frontmostApplication?.processIdentifier
+        front: { onMainLoop { NSWorkspace.shared.frontmostApplication?.processIdentifier } ?? nil },
+        activate: { pid in
+            (try? briefly { () throws -> Bool in
+                guard let done = onMainLoop({ NSRunningApplication(processIdentifier: pid)?.activate() }),
+                      let activated = done else { throw Outcome.identity }
+                return activated
+            }) ?? false
         },
-        activate: { NSRunningApplication(processIdentifier: $0)?.activate() ?? false },
         now: { ProcessInfo.processInfo.systemUptime },
         pause: { Thread.sleep(forTimeInterval: $0) })
     let session = Session(link: Link(socket), desk: desk, chrome: identity, debugPort: endpoint.port)
@@ -278,13 +313,42 @@ private func runSession() throws {
             if line == nil { return }
         }
     }
-    while !session.over, waiting.wait(timeout: .now() + 600) == .success {
+    // Between commands the loop wakes only while a window check is owed; a window found then is reported with the
+    // next command, so the loop goes on while that report waits.
+    var idleDeadline = ProcessInfo.processInfo.systemUptime + 600
+    while !session.over || session.verdict,
+          let wait = nextWait(now: ProcessInfo.processInfo.systemUptime, watchEnd: session.watchEnd, idleDeadline: idleDeadline) {
+        guard waiting.wait(timeout: .now() + wait) == .success else {
+            session.tick()
+            continue
+        }
         lock.lock()
         let line = lines.removeFirst()
         lock.unlock()
         guard let line, say(session.run(line)) else { break }
+        idleDeadline = ProcessInfo.processInfo.systemUptime + 600
     }
     if !session.over { session.shutdown() }
+}
+
+private final class Finish: @unchecked Sendable { var result: Result<Void, Error> = .success(()) }
+
+// AppKit keeps the frontmost app and the list of running apps current only while the main run loop runs. For a
+// session it therefore runs on the main thread the whole time; the session works on a thread of its own and asks
+// its questions about applications through `onMainLoop`.
+private func sessionBesideRunLoop() throws {
+    alarm(0)
+    let finish = Finish()
+    Thread.detachNewThread {
+        finish.result = Result { try runSession() }
+        // Queued on the loop, so finishing before the loop has started is not lost.
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { CFRunLoopStop(CFRunLoopGetMain()) }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+    // Without a source of its own the loop would return at once.
+    RunLoop.main.add(Timer(timeInterval: 86_400, repeats: true) { _ in }, forMode: .common)
+    CFRunLoopRun()
+    try finish.result.get()
 }
 
 @main
@@ -295,7 +359,7 @@ enum GlideChrome {
         alarm(25)
         do {
             let command = try Command(Array(CommandLine.arguments.dropFirst()))
-            if case .session = command { return try runSession() }
+            if case .session = command { return try sessionBesideRunLoop() }
             guard case let .observe(request) = command else {
                 guard let url = command.url else { throw Outcome.arguments }
                 let (chrome, tabs) = try Chrome.tabs(at: url, until: ProcessInfo.processInfo.systemUptime + 18)

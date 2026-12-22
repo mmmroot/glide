@@ -95,6 +95,7 @@ final class Seat {
     var restores = true
     var running = true
     var clock: TimeInterval = 0
+    var paused: (() -> Void)?
 }
 
 func ax(_ id: String, _ role: String, _ name: String = "", backend: Int? = nil, parent: String? = "1",
@@ -138,7 +139,7 @@ func world() -> (Browser, Seat, Session) {
     let desk = Desk(identity: { guard seat.running else { throw Outcome.identity }; return chromeID },
                     front: { seat.front },
                     activate: { seat.activated.append($0); if seat.restores { seat.front = $0 }; return seat.restores },
-                    now: { seat.clock }, pause: { seat.clock += $0 })
+                    now: { seat.clock }, pause: { seat.clock += $0; seat.paused?() })
     return (browser, seat, Session(link: Link(browser, now: { seat.clock }), desk: desk, chrome: chromeID, debugPort: 9222))
 }
 
@@ -429,8 +430,9 @@ func sessionChecks() throws {
     }
     // The same proof is repeated immediately before the first input frame.
     // Right before and right after each step that runs page script, and again as the last exchange before the input.
-    for (command, moments, script) in [("click h1 1", [2, 3, 4], "DOM.scrollIntoViewIfNeeded"), ("type h1 2 hello", [2, 3, 4], "DOM.focus"),
-                                       ("key h1 Enter", [2], "")] {
+    // (type's first tab list is its own proof before it reads the page, covered above.)
+    for (command, moments, script) in [("click h1 1", [1, 2, 3], "DOM.scrollIntoViewIfNeeded"), ("type h1 2 hello", [2, 3, 4], "DOM.focus"),
+                                       ("key h1 Enter", [1], "")] {
         for moment in moments {
             let (browser, _, session) = held()
             var calls = 0
@@ -441,8 +443,8 @@ func sessionChecks() throws {
             expect(session.run(command) == ["DONE 3 LEFT_SITE"])
             expect(browser.count("Input.") == 0 && browser.sent.last?.method == "Target.getTargets")
             // The step is not sent to a tab that has left; after a step that ran, only the tab list is read.
-            if moment == 2, !script.isEmpty { expect(browser.count(script) == 0) }
-            if moment == 3 { expect(browser.names().suffix(2) == [script, "Target.getTargets"]) }
+            if moment == moments[0], !script.isEmpty { expect(browser.count(script) == 0) }
+            if moment == moments[0] + 1 { expect(browser.names().suffix(2) == [script, "Target.getTargets"]) }
         }
     }
 
@@ -469,11 +471,13 @@ func sessionChecks() throws {
         let (browser, seat, session) = held()
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
-        expect(Array(browser.names(from: start).prefix(15)) == [
-            "Target.getTargets", "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getFullAXTree",
+        expect(browser.names(from: start) == [
+            "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getFullAXTree",
             "DOM.describeNode", "DOM.describeNode", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
             "DOM.getNodeForLocation", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
+            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+        // The reply does not wait for a window: no time passes.
+        expect(seat.clock == 0)
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
         expect(mouse.map { $0.params["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
         expect(mouse.allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 && $0.session == "s-T1" })
@@ -481,13 +485,13 @@ func sessionChecks() throws {
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 20)
         let deep = browser.sent.last { $0.method == "DOM.describeNode" }!.params
         expect(deep["depth"] as? Int == -1 && deep["pierce"] as? Bool == true)
-        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 12)
+        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 4)
         expect(seat.activated.isEmpty && !session.over)
         // On a scrolled page the hit test takes the place in the page, the mouse the place in the window.
         browser.scroll = 2500.4
         expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2520)
-        expect(browser.sent.suffix(11).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 })
+        expect(browser.sent.suffix(4).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 })
     }
     // Anything drawn over the element, or a shape that is not a real box, stops the click.
     for obstacle in ["other", "error", "flat", "negative", "far", "none", "short", "huge", "below", "pinched", "shifted", "unmeasured",
@@ -960,5 +964,381 @@ func sessionChecks() throws {
         expect(!printed.joined().contains("secret") && !printed.joined().contains("private"))
         expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|\[[0-9]+\] .*|heading .*|text .*)\z"#,
                                              options: .regularExpression) != nil })
+    }
+
+    watchChecks()
+}
+
+func popup(_ browser: Browser, _ id: String = "P1", opener: String? = "T1") {
+    browser.order.append(id)
+    browser.pages[id] = ("https://ads.example/", opener)
+}
+
+func closedTabs(_ browser: Browser) -> [String] {
+    browser.sent.filter { $0.method == "Target.closeTarget" }.compactMap { $0.params["targetId"] as? String }
+}
+
+// The window check after the reply: the session loop's `tick`, the sweep at the start of the next command, and the
+// rules for how long a step is watched.
+func watchChecks() {
+    // The loop's sleep.
+    expect(nextWait(now: 10, watchEnd: nil, idleDeadline: 600) == 590)
+    expect(nextWait(now: 600, watchEnd: nil, idleDeadline: 600) == nil && nextWait(now: 601, watchEnd: 601.2, idleDeadline: 600) == nil)
+    expect(nextWait(now: 10, watchEnd: 10.4, idleDeadline: 600) == 0.05)
+    expect(abs(nextWait(now: 10.38, watchEnd: 10.4, idleDeadline: 600)! - 0.02) < 1e-9)
+    expect(nextWait(now: 10.395, watchEnd: 10.4, idleDeadline: 600) == 0.01 && nextWait(now: 11, watchEnd: 10.4, idleDeadline: 600) == 0.01)
+    expect(abs(nextWait(now: 599.995, watchEnd: 600.2, idleDeadline: 600)! - 0.005) < 1e-9)
+
+    // The short second look at a running application: only "not there" is tried again, and not for long.
+    do {
+        var clock = 0.0, turns = 0, tries = 0
+        expect((try? retrying(until: 0.25, now: { clock }, turn: { turns += 1 }) { 7 }) == 7 && turns == 0)
+        let third = try? retrying(until: 0.25, now: { clock }, turn: { turns += 1; clock += 0.002 }) { () throws -> Int in
+            tries += 1
+            if tries < 3 { throw Outcome.identity }
+            return 9
+        }
+        expect(third == 9 && turns == 2)
+        (turns, clock) = (0, 0)
+        rejects(.identity) {
+            _ = try retrying(until: 0.25, now: { clock }, turn: { turns += 1; clock += 0.002 }) { () throws -> Int in throw Outcome.identity }
+        }
+        expect((120...130).contains(turns))
+        turns = 0
+        rejects(.changed) {
+            _ = try retrying(until: 1, now: { 0 }, turn: { turns += 1 }) { () throws -> Int in throw Outcome.changed }
+        }
+        expect(turns == 0)
+        rejects(.identity) {
+            _ = try retrying(until: 1, now: { 0 }, turn: { turns += 1 }) { () throws -> Int in throw Outcome.identity }
+        }
+        expect(turns == 199)
+    }
+
+    // The re-check wants the validated instance and ignores other processes with the same bundle id.
+    expect((try? validatedInstance(among: [1, 2, 3]) { $0 == 2 }) == 2)
+    rejects(.identity) { _ = try validatedInstance(among: [1, 3]) { $0 == 2 } }
+    rejects(.identity) { _ = try validatedInstance(among: [2, 2]) { $0 == 2 } }
+    rejects(.identity) { _ = try validatedInstance(among: [Int]()) { _ in true } }
+
+    // A window that comes after the reply is closed by the loop, focus is handed back then, nothing is printed, and
+    // the next command, whatever it is, only carries the news.
+    let commands = ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "open https://example.com/n",
+                    "hold https://example.com/app", "close h1"]
+    for next in commands + ["quit", "nonsense"] {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"] && session.watchEnd == 0.4)
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        session.tick()
+        expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.over && session.verdict)
+        let start = browser.sent.count
+        expect(session.run(next) == ["FOCUS RESTORED", "DONE 4 FOCUS_TAKEN"] && browser.sent.count == start && !session.verdict)
+        expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"] && browser.sent.count == start)
+    }
+    // Without a tick in between, the next command finds it first, and hands focus back to the app that was in front
+    // when the step ran even though Chrome is in front by now.
+    for next in commands {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        expect(session.run(next) == ["FOCUS RESTORED", "DONE 4 FOCUS_TAKEN"] && closedTabs(browser) == ["P1"] && seat.activated == [900])
+    }
+    // quit never depends on a tab list: with a check owed and the list failing, tabs the session opened are closed.
+    do {
+        let (browser, _, session) = held()
+        expect(session.run("open https://example.com/mine").first == "OPENED h2")
+        expect(session.run("click h1 1").last == "DONE 4 OK")
+        browser.fail = ["Target.getTargets"]
+        expect(session.run("quit") == ["DONE 5 OK"] && session.over && closedTabs(browser) == ["N1"])
+        expect(session.watchEnd == nil)
+    }
+    // Any other command reports a failing check as its own outcome and changes nothing.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.1
+        browser.fail = ["Target.getTargets"]
+        expect(session.run("close h1") == ["DONE 4 INCOMPLETE"])
+        browser.fail = []
+        expect(session.run("close h1") == ["RELEASED", "DONE 5 OK"])
+    }
+
+    // How long a step is watched. One timestamp, taken before the tab list is read, decides.
+    do {
+        // A check that started before the 0.4 s ended is not the last one, however late its answer comes.
+        var (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.39
+        browser.hooks["Target.getTargets"] = { _, _ in seat.clock = 0.43 }
+        session.tick()
+        expect(session.watchEnd == 0.4 && !session.over)
+        browser.hooks = [:]
+        popup(browser)
+        seat.front = 45
+        session.tick()
+        expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.verdict)
+
+        // A check that starts at or after the end is the last one: after it nothing more is read.
+        (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.45
+        var start = browser.sent.count
+        session.tick()
+        expect(browser.names(from: start) == ["Target.getTargets"] && session.watchEnd == nil)
+        session.tick()
+        expect(browser.sent.count == start + 1)
+        // A tab that comes after it is the owner's business.
+        popup(browser)
+        seat.front = 45
+        expect(session.run("observe h1").last == "DONE 4 OK" && closedTabs(browser).isEmpty && seat.activated.isEmpty)
+
+        // Later than 0.5 s after the step nothing is closed or activated, by the loop or by a command.
+        for way in ["tick", "command"] {
+            (browser, seat, session) = held()
+            expect(session.run("click h1 1").last == "DONE 3 OK")
+            seat.clock = 0.51
+            popup(browser)
+            seat.front = 45
+            start = browser.sent.count
+            if way == "tick" {
+                session.tick()
+                expect(browser.sent.count == start && session.watchEnd == nil)
+            }
+            expect(session.run("observe h1").last == "DONE 4 OK" && closedTabs(browser).isEmpty && seat.activated.isEmpty && !session.over)
+            // It stays theirs when a later step is watched.
+            seat.front = 900
+            expect(session.run("click h1 1") == ["CLICKED", "DONE 5 OK"] && closedTabs(browser).isEmpty && seat.activated.isEmpty)
+        }
+
+        // A read that fails keeps the watch while it is not yet due and drops it once it is.
+        for (moment, kept) in [(0.2, true), (0.45, false)] {
+            for trouble in ["fail", "silent", "garbage"] {
+                (browser, seat, session) = held()
+                expect(session.run("click h1 1").last == "DONE 3 OK")
+                seat.clock = moment
+                switch trouble {
+                case "fail": browser.fail = ["Target.getTargets"]
+                case "silent": browser.silent = ["Target.getTargets"]
+                default: browser.garbage = ["Target.getTargets"]
+                }
+                session.tick()
+                expect((session.watchEnd != nil) == kept && !session.over && !session.verdict)
+            }
+        }
+        // A read that takes longer than the watch lasts ends it too.
+        (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.3
+        browser.fail = ["Target.getTargets"]
+        browser.hooks["Target.getTargets"] = { _, _ in seat.clock = 0.6 }
+        session.tick()
+        expect(session.watchEnd == nil && !session.over)
+
+        // With no check owed the loop sends nothing.
+        (browser, seat, session) = held()
+        start = browser.sent.count
+        session.tick()
+        expect(browser.sent.count == start)
+    }
+
+    // A check for an earlier step does not shorten the command that runs it.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.1
+        let start = browser.deadlines.count
+        expect(session.run("observe h1").last == "DONE 4 OK")
+        expect(browser.deadlines[start] == 0.1 + 2 && browser.deadlines.last == 0.1 + 15)
+    }
+
+    // Each held tab is watched for its own step only.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("open https://example.com/mine").first == "OPENED h2")
+        expect(session.run("observe h2").last == "DONE 4 OK")
+        expect(session.run("click h1 1").last == "DONE 5 OK")
+        seat.clock = 0.25
+        expect(session.run("click h2 1").last == "DONE 6 OK")
+        seat.clock = 0.55
+        // 0.55 s after its step the first tab opens one: not this session's doing.
+        popup(browser, "P1", opener: "T1")
+        session.tick()
+        expect(closedTabs(browser).isEmpty && !session.over)
+        // The second tab's step is 0.3 s old.
+        popup(browser, "P2", opener: "N1")
+        seat.front = 45
+        session.tick()
+        expect(closedTabs(browser) == ["P2", "N1"] && seat.activated == [900] && browser.pages["P1"] != nil)
+    }
+
+    // The app to hand focus back to is read by each input command, never kept from an older one: the owner went to
+    // Chrome between two quick commands, so nothing is activated for a window from the second.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.1
+        seat.front = 45
+        browser.hooks["Input.dispatchKeyEvent"] = { browser, _ in if browser.pages["P1"] == nil { popup(browser) } }
+        expect(session.run("key h1 Tab") == ["POPUP_CLOSED", "DONE 4 FOCUS_TAKEN"] && seat.activated.isEmpty)
+    }
+
+    // A step that ran page script is watched even when its command then stops or its input fails.
+    for scene in ["obscured", "unfocused", "input"] {
+        let (browser, seat, session) = held()
+        switch scene {
+        case "obscured":
+            browser.hit = nil
+            expect(session.run("click h1 1") == ["DONE 3 OBSCURED"])
+        case "unfocused":
+            browser.focusLands = false
+            expect(session.run("type h1 2 x") == ["DONE 3 NOT_EDITABLE"])
+        default:
+            browser.fail = ["Input.dispatchKeyEvent"]
+            expect(session.run("key h1 Tab") == ["DONE 3 INCOMPLETE"])
+        }
+        expect(session.watchEnd == 0.4)
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        session.tick()
+        expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.verdict)
+    }
+    // Releasing the tab does not end the watch on what its step may still open.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        expect(session.run("close h1") == ["RELEASED", "DONE 4 OK"])
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        session.tick()
+        expect(closedTabs(browser) == ["P1"] && seat.activated == [900])
+    }
+
+    // Tabs that were there before the first tab list, and tabs the session opens, are never windows to close.
+    do {
+        var (browser, seat, session) = world()
+        expect(session.run("open https://example.com/n") == ["OPENED h1", "DONE 1 OK"])
+        expect(Array(browser.names().prefix(2)) == ["Target.getTargets", "Target.createTarget"])
+        expect(session.run("observe h1").last == "DONE 2 OK")
+        browser.hooks["Input.dispatchMouseEvent"] = { _, _ in seat.front = 45 }
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"] && closedTabs(browser).isEmpty)
+
+        (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.1
+        seat.front = 45
+        expect(session.run("open https://example.com/n") == ["OPENED h2", "DONE 4 OK"])
+        session.tick()
+        expect(closedTabs(browser).isEmpty && !session.over && seat.activated.isEmpty)
+    }
+
+    // Chrome must still be the validated one between closing a window and activating anything.
+    for way in ["tick", "command"] {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        browser.hooks["Target.closeTarget"] = { _, _ in seat.running = false }
+        if way == "tick" { session.tick() } else { expect(session.run("observe h1") == ["DONE 4 CHROME_UNAVAILABLE"]) }
+        expect(closedTabs(browser) == ["P1"] && seat.activated.isEmpty && session.over && !session.verdict)
+        let start = browser.sent.count
+        expect(session.run("observe h1").last?.hasSuffix("CHROME_UNAVAILABLE") == true && browser.sent.count == start)
+    }
+    // The loop does nothing more once Chrome is gone or the connection is closed.
+    for scene in ["gone", "closed"] {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        if scene == "gone" { seat.running = false } else { browser.closed = true }
+        let start = browser.sent.count
+        session.tick()
+        expect(session.over && !session.verdict && session.watchEnd == nil && seat.activated.isEmpty && closedTabs(browser).isEmpty)
+        expect(browser.sent.count == start + (scene == "gone" ? 0 : 1))
+        expect(session.run("observe h1") == ["DONE 4 CHROME_UNAVAILABLE"])
+    }
+
+    // Chrome comes to the front a moment after its new tab exists: the hand-back waits for that, at most 0.5 s.
+    for scene in ["soon", "never", "owner in Chrome", "front unknown"] {
+        let (browser, seat, session) = held()
+        if scene == "owner in Chrome" { seat.front = 45 }
+        if scene == "front unknown" { seat.front = nil }
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        // (The owner who was in Chrome has moved to another application since.)
+        seat.front = 900
+        popup(browser)
+        if scene == "soon" { seat.paused = { if seat.clock >= 0.4 { seat.front = 45 } } }
+        session.tick()
+        let waited = seat.clock - 0.2
+        expect(closedTabs(browser) == ["P1"] && session.verdict)
+        switch scene {
+        case "soon":
+            expect(seat.activated == [900] && abs(waited - 0.2) < 0.011)
+            expect(session.run("observe h1") == ["FOCUS RESTORED", "DONE 4 FOCUS_TAKEN"])
+        case "never":
+            expect(seat.activated.isEmpty && abs(waited - 0.5) < 0.011)
+            expect(session.run("observe h1") == ["POPUP_CLOSED", "DONE 4 FOCUS_TAKEN"])
+        default:
+            // Nobody to hand focus back to, so nothing to wait for.
+            expect(seat.activated.isEmpty && waited == 0)
+            expect(session.run("observe h1") == ["POPUP_CLOSED", "DONE 4 FOCUS_TAKEN"])
+        }
+    }
+    // A popup that left Chrome behind never makes Glide activate anything.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser)
+        seat.paused = { seat.front = 901 }
+        session.tick()
+        expect(seat.activated.isEmpty && session.run("observe h1") == ["POPUP_CLOSED", "DONE 4 FOCUS_TAKEN"])
+    }
+
+    // The owner was in Chrome and opens a tab of their own while a step is still watched: not Glide's business.
+    do {
+        let (browser, seat, session) = held()
+        seat.front = 45
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser, "P1", opener: nil)
+        session.tick()
+        expect(!session.over && !session.verdict && closedTabs(browser).isEmpty && seat.activated.isEmpty)
+        expect(session.run("observe h1").last == "DONE 4 OK")
+    }
+
+    // Several windows share one limit for closing them.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        popup(browser, "P1")
+        popup(browser, "P2")
+        browser.hooks["Target.closeTarget"] = { _, _ in seat.clock += 0.5 }
+        session.tick()
+        let limits = zip(browser.sent, browser.deadlines).filter { $0.0.method == "Target.closeTarget" }.map(\.1)
+        expect(limits.count == 2 && limits[0] == 0.2 + 2 && limits[1] == limits[0])
+    }
+
+    // A prompt the page raised between commands is dismissed then and reported with the next reply.
+    do {
+        let (browser, seat, session) = held()
+        expect(session.run("click h1 1").last == "DONE 3 OK")
+        seat.clock = 0.2
+        browser.events["Target.getTargets"] = [
+            ["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "alert"]]]
+        session.tick()
+        expect(browser.count("Page.handleJavaScriptDialog") == 1 && !session.over)
+        let reply = session.run("observe h1")
+        expect(reply.suffix(2) == ["DIALOG_DISMISSED", "DONE 4 OK"])
+        expect(session.run("observe h1").suffix(2).first != "DIALOG_DISMISSED")
     }
 }
