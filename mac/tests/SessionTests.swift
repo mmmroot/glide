@@ -8,6 +8,8 @@ final class Browser: Wire {
     var dom = [Int: Fields]()
     var quads: [[Double]] = [[10, 10, 50, 10, 50, 30, 10, 30]]
     var hit: Int? = 70
+    var frameID: Any? = "T1"
+    var size = (width: 800.0, height: 600.0)
     var focusLands = true
     var fail = Set<String>()
     var silent = Set<String>()
@@ -22,7 +24,8 @@ final class Browser: Wire {
     var refused = 0
     var success: Any? = true
     var scroll = 0.0
-    var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0]
+    var across = 0.0
+    var view: Fields = ["scale": 1, "offsetX": 0, "offsetY": 0, "zoom": 1]
     var deadlines = [TimeInterval]()
     var shot: Any? = png().base64EncodedString()
 
@@ -64,7 +67,7 @@ final class Browser: Wire {
             if let success { result["success"] = success }
             if success as? Bool == true { pages[params["targetId"] as! String] = nil }
         case "Page.getLayoutMetrics":
-            result["cssLayoutViewport"] = ["pageX": 0, "pageY": scroll, "clientWidth": 800, "clientHeight": 600]
+            result["cssLayoutViewport"] = ["pageX": across, "pageY": scroll, "clientWidth": size.width, "clientHeight": size.height]
             result["cssVisualViewport"] = view
         case "Accessibility.getFullAXTree": result["nodes"] = nodes
         case "Page.captureScreenshot": if let shot { result["data"] = shot }
@@ -75,6 +78,7 @@ final class Browser: Wire {
         case "DOM.getNodeForLocation":
             guard let hit else { push(["id": id, "error": ["message": "x"]]); return }
             result["backendNodeId"] = hit
+            if let frameID { result["frameId"] = frameID }
         case "DOM.focus":
             if focusLands, let backend = params["backendNodeId"] as? Int,
                let index = nodes.firstIndex(where: { $0["backendDOMNodeId"] as? Int == backend }) {
@@ -153,7 +157,7 @@ func world() -> (Browser, Seat, Session) {
     ]
     browser.dom = [7: element("BUTTON", 7, [], children: [element("#text", 70)]), 8: element("INPUT", 8, ["type", "text"]),
                    9: element("A", 9, ["href", "/more?x=1"]), 10: element("BUTTON", 10), 11: element("INPUT", 11, ["TYPE", "Password"]),
-                   1: element("HTML", 1), 5: element("DIV", 5)]
+                   1: element("#document", 1), 5: element("DIV", 5), 70: element("#text", 70)]
     let desk = Desk(identity: { guard seat.running else { throw Outcome.identity }; return chromeID },
                     front: { seat.front },
                     activate: { seat.activated.append($0); if seat.restores { seat.front = $0 }; return seat.restores },
@@ -178,6 +182,15 @@ func held() -> (Browser, Seat, Session) {
 func plain() -> (Browser, Seat, Session) {
     let (browser, seat, session) = held()
     browser.nodes.removeAll { $0["nodeId"] as? String == "11" }
+    return (browser, seat, session)
+}
+
+// The same with its picture taken: what `point` needs. The next command is the fourth.
+func near(_ value: Any?, _ wanted: Double) -> Bool { (value as? Double).map { abs($0 - wanted) < 1e-6 } == true }
+
+func pictured() -> (Browser, Seat, Session) {
+    let (browser, seat, session) = plain()
+    expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/1.png", "DONE 3 OK"])
     return (browser, seat, session)
 }
 
@@ -358,7 +371,10 @@ func sessionChecks() throws {
         var number = 2
         for bad in ["", "hold", "hold https://example.com/app extra", "hold https://example.com/app?x", "observe", "observe h0",
                     "observe h01", "observe h2", "observe H1", "click h1", "click h1 0", "click h1 01", "click h1 1 2",
-                    "click h1 one", "type h1 1", "key h1 F5", "picture", "picture h2", "picture h1 x", "picture H1", "picture h1 ", "key h1 enter", "key h1", "close", "quit now", "bogus",
+                    "click h1 one", "type h1 1", "key h1 F5", "picture", "picture h2", "picture h1 x", "picture H1", "picture h1 ",
+                    "point", "point h1", "point h1 10", "point h1 10 10 ", "point h1 10 10 10", "point h1 01 10", "point h1 10 01", "point h1 10 -1",
+                    "point h1 +1 10", "point h1 1.5 10", "point h1 100000 10", "point h1 10 100000", "point h1 \u{661} 10", "point h1  10",
+                    "point h2 10 10", "point H1 10 10", "key h1 enter", "key h1", "close", "quit now", "bogus",
                     "observe h1 ", " observe h1", "key h1 Tab\u{7}", "type h1 2 a\u{7}b", "type h1 2 a\u{2028}b",
                     "type h1 2 a\u{200B}b", "type h1 3 " + String(repeating: "x", count: 2001)] {
             number += 1
@@ -449,13 +465,13 @@ func sessionChecks() throws {
     for (change, outcome) in [("gone", "TAB_GONE"), ("https://other.example/app", "LEFT_SITE"),
                               ("https://example.com:8443/app", "LEFT_SITE"), ("http://example.com/app", "LEFT_SITE"),
                               ("chrome://settings/", "LEFT_SITE")] {
-        for command in ["observe h1", "click h1 1", "type h1 2 hello", "key h1 Enter", "picture h1"] {
-            let (browser, _, session) = held()
+        for command in ["observe h1", "click h1 1", "type h1 2 hello", "key h1 Enter", "picture h1", "point h1 10 10"] {
+            let (browser, _, session) = pictured()
             browser.order.insert("T0", at: 0)
             browser.pages["T0"] = ("https://example.com/app", nil)
             if change == "gone" { browser.pages["T1"] = nil } else { browser.pages["T1"]?.url = change }
             let start = browser.sent.count
-            expect(session.run(command) == ["DONE 3 \(outcome)"])
+            expect(session.run(command) == ["DONE 4 \(outcome)"])
             expect(browser.names(from: start) == ["Target.getTargets"])
         }
     }
@@ -521,11 +537,21 @@ func sessionChecks() throws {
         // On a scrolled page the hit test takes the place in the page, the mouse the place in the window.
         browser.scroll = 2500.4
         expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
-        expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2520)
-        expect(browser.sent.suffix(4).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 })
+        // They are the same spot, also when the page is scrolled by a fraction of a pixel.
+        expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2521)
+        expect(browser.sent.suffix(4).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && near($0.params["y"], 20.6) })
+    }
+    // Nor is an element clicked outside a page area of a broken size.
+    for (quad, size) in [([780.0, 10, 820, 10, 820, 30, 780, 30], (800.5, 600.0)), ([10.0, 580, 50, 580, 50, 620, 10, 620], (800.0, 600.5))] {
+        let (browser, _, session) = held()
+        (browser.quads, browser.size) = ([quad], size)
+        (browser.across, browser.scroll) = (0.2, 0.2)
+        expect(session.run("click h1 1") == ["DONE 3 OBSCURED"] && browser.count("Input.") == 0)
+        (browser.across, browser.scroll) = (0, 0)
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
     }
     // Anything drawn over the element, or a shape that is not a real box, stops the click.
-    for obstacle in ["other", "error", "flat", "negative", "far", "none", "short", "huge", "below", "pinched", "shifted", "unmeasured",
+    for obstacle in ["other", "error", "flat", "negative", "far", "none", "short", "huge", "below", "beside", "pinched", "shifted", "unmeasured",
                      "frame", "inframe"] {
         let (browser, _, session) = held()
         switch obstacle {
@@ -537,6 +563,7 @@ func sessionChecks() throws {
         case "none": browser.quads = []
         case "short": browser.quads = [[10, 10, 50, 10]]
         case "below": browser.quads = [[10, 590, 50, 590, 50, 612, 10, 612]]
+        case "beside": browser.quads = [[810, 10, 850, 10, 850, 30, 810, 30]]
         case "pinched": browser.view["scale"] = 2
         case "shifted": browser.view["offsetY"] = 4
         case "unmeasured": browser.view = [:]
@@ -772,10 +799,11 @@ func sessionChecks() throws {
     }
     // A step that fails without opening anything is reported as its own failure, and nothing is typed or clicked.
     for (command, step) in [("type h1 2 hello", "DOM.focus"), ("click h1 1", "DOM.scrollIntoViewIfNeeded"),
-                            ("click h1 1", "Input.dispatchMouseEvent"), ("key h1 Enter", "Input.dispatchKeyEvent")] {
-        let (browser, seat, session) = held()
+                            ("click h1 1", "Input.dispatchMouseEvent"), ("key h1 Enter", "Input.dispatchKeyEvent"),
+                            ("point h1 10 10", "Input.dispatchMouseEvent")] {
+        let (browser, seat, session) = pictured()
         browser.fail = [step]
-        expect(session.run(command) == ["DONE 3 INCOMPLETE"] && !session.over)
+        expect(session.run(command) == ["DONE 4 INCOMPLETE"] && !session.over)
         expect(browser.count("Input.") == (step.hasPrefix("Input.") ? 1 : 0) && seat.activated.isEmpty)
     }
     // A step that uses up the command's time gets its check, and the command then gets no extra time.
@@ -818,11 +846,11 @@ func sessionChecks() throws {
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"] && seat.activated.isEmpty && browser.pages["O1"] != nil)
     }
     // A tab the held tab opened before the command (the owner followed a link there) is not this command's popup.
-    for command in ["click h1 1", "type h1 2 hello", "key h1 Enter"] {
-        let (browser, seat, session) = held()
+    for command in ["click h1 1", "type h1 2 hello", "key h1 Enter", "point h1 10 10"] {
+        let (browser, seat, session) = pictured()
         browser.order.append("O1")
         browser.pages["O1"] = ("https://example.com/earlier", "T1")
-        expect(session.run(command).last == "DONE 3 OK" && browser.pages["O1"] != nil && seat.activated.isEmpty && !session.over)
+        expect(session.run(command).last == "DONE 4 OK" && browser.pages["O1"] != nil && seat.activated.isEmpty && !session.over)
     }
     // A closed connection during such a step is reported as that, not as the step's own failure.
     do {
@@ -890,14 +918,15 @@ func sessionChecks() throws {
         }
     }
     // The same guard surrounds typing and keys.
-    for command in ["type h1 2 hello", "key h1 Enter"] {
-        let (browser, seat, session) = held()
-        browser.hooks[command.hasPrefix("type") ? "Input.insertText" : "Input.dispatchKeyEvent"] = { browser, _ in
+    for (command, input) in [("type h1 2 hello", "Input.insertText"), ("key h1 Enter", "Input.dispatchKeyEvent"),
+                             ("point h1 10 10", "Input.dispatchMouseEvent")] {
+        let (browser, seat, session) = pictured()
+        browser.hooks[input] = { browser, _ in
             browser.order.append("P1")
             browser.pages["P1"] = ("https://ads.example/", "T1")
             seat.front = 45
         }
-        expect(session.run(command) == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"] && seat.activated == [900])
+        expect(session.run(command) == ["FOCUS RESTORED", "DONE 4 FOCUS_TAKEN"] && seat.activated == [900])
     }
 
     // Script dialogs and file pickers raised by a step are dealt with and reported, never shown.
@@ -986,9 +1015,9 @@ func sessionChecks() throws {
         browser.silent = []
         var printed = [String]()
         for method in Method.allCases.map(\.rawValue) where method != "Target.detachFromTarget" {
-            let (browser, _, session) = plain()
+            let (browser, _, session) = pictured()
             browser.fail = [method]
-            for command in ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n", "close h1"] {
+            for command in ["observe h1", "click h1 1", "point h1 10 10", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n", "close h1"] {
                 printed += session.run(command)
             }
         }
@@ -999,6 +1028,7 @@ func sessionChecks() throws {
 
     watchChecks()
     pictureChecks()
+    pointChecks()
 }
 
 func popup(_ browser: Browser, _ id: String = "P1", opener: String? = "T1") {
@@ -1093,7 +1123,7 @@ func watchChecks() {
 
     // A window that comes after the reply is closed by the loop, focus is handed back then, nothing is printed, and
     // the next command, whatever it is, only carries the news.
-    let commands = ["observe h1", "click h1 1", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n",
+    let commands = ["observe h1", "click h1 1", "point h1 10 10", "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n",
                     "hold https://example.com/app", "close h1"]
     for next in commands + ["quit", "nonsense"] {
         let (browser, seat, session) = held()
@@ -1541,6 +1571,271 @@ func watchChecks() {
     }
 }
 
+// A click at a pixel of the latest picture.
+func pointChecks() {
+    func mouse(_ browser: Browser) -> [Fields] { browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }.map(\.params) }
+    func at(_ params: Fields?) -> [Int?] { [params?["x"] as? Int, params?["y"] as? Int] }
+
+    // Proof, what the window shows, the tree, what is at the spot, everything around it, proof, three mouse frames.
+    do {
+        let (browser, seat, session) = pictured()
+        browser.scroll = 2500.4
+        browser.across = 40.6
+        expect(session.run("picture h1").last == "DONE 4 OK")
+        let start = browser.sent.count
+        expect(session.run("point h1 30 20") == ["CLICKED", "DONE 5 OK"])
+        expect(browser.names(from: start) == [
+            "Target.getTargets", "Page.getLayoutMetrics", "Accessibility.getFullAXTree", "DOM.getNodeForLocation",
+            "DOM.describeNode", "DOM.describeNode", "DOM.describeNode", "Target.getTargets",
+            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+        expect(browser.sent.filter { $0.method == "DOM.describeNode" }.suffix(3).map { $0.params["backendNodeId"] as? Int } == [70, 7, 1])
+        expect(mouse(browser).map { $0["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
+        expect(mouse(browser).map { $0["button"] as? String } == ["none", "left", "left"])
+        expect(mouse(browser).map { $0["clickCount"] as? Int } == [0, 1, 1])
+        expect(at(browser.last("DOM.getNodeForLocation")) == [71, 2521])
+        // The click goes exactly where the hit test looked, and that is inside the pixel asked for.
+        expect(mouse(browser).allSatisfy { near($0["x"], 30.4) && near($0["y"], 20.6) })
+        expect(session.watchEnd == 0.4 && seat.activated == [] && !session.over)
+        browser.scroll = 100
+        browser.across = 0
+        expect(session.run("picture h1").last == "DONE 6 OK")
+        // The same picture serves again while the page stays put.
+        expect(session.run("point h1 0 0") == ["CLICKED", "DONE 7 OK"] && at(mouse(browser).last) == [0, 0])
+        expect(session.run("point h1 799 599") == ["CLICKED", "DONE 8 OK"] && at(mouse(browser).last) == [799, 599])
+        let sent = browser.sent.count
+        expect(session.run("point h1 800 10") == ["DONE 9 INVALID_REQUEST"] && session.run("point h1 10 600") == ["DONE 10 INVALID_REQUEST"])
+        // (Each command starts with the window check while an earlier step is still watched.)
+        expect(browser.names(from: sent).allSatisfy { $0 == "Target.getTargets" } && mouse(browser).count == 9)
+    }
+    // It needs a picture, not an `observe`; and the picture must be of that tab.
+    do {
+        let (browser, _, session) = world()
+        browser.nodes.removeAll { $0["nodeId"] as? String == "11" }
+        browser.order.append("T2")
+        browser.pages["T2"] = ("https://example.com/two", nil)
+        expect(session.run("hold https://example.com/app").first == "HELD h1" && session.run("hold https://example.com/two").first == "HELD h2")
+        let start = browser.sent.count
+        expect(session.run("point h1 10 10") == ["DONE 3 STALE"] && browser.sent.count == start)
+        expect(session.run("picture h1").last == "DONE 4 OK" && session.run("point h2 10 10") == ["DONE 5 STALE"])
+        expect(session.run("point h1 10 10") == ["CLICKED", "DONE 6 OK"])
+    }
+    // From the picture's pixels to the page's, for displays that draw one page pixel with more or fewer of theirs.
+    for (shot, size, given, spot) in [((1600, 1200), (800.0, 600.0), (0, 0), [0, 0]), ((1600, 1200), (800, 600), (1, 1), [0, 0]),
+                                      ((1600, 1200), (800, 600), (2, 3), [1, 1]), ((1600, 1200), (800, 600), (1599, 1199), [799, 599]),
+                                      ((1200, 900), (800, 600), (100, 101), [67, 67]), ((1200, 900), (800, 600), (1199, 899), [799, 599]),
+                                      ((400, 300), (800, 600), (399, 0), [799, 1]), ((3200, 2400), (800, 600), (3199, 7), [799, 1]),
+                                      // The display rounded the last row up: one that is not in the page is not clicked.
+                                      ((150, 152), (100, 101), (0, 150), [0, 100]), ((150, 152), (100, 101), (0, 151), [])] {
+        let (browser, _, session) = plain()
+        browser.shot = png(shot.0, shot.1).base64EncodedString()
+        browser.size = size
+        expect(session.run("picture h1").last == "DONE 3 OK")
+        let reply = session.run("point h1 \(given.0) \(given.1)")
+        expect(spot.isEmpty ? reply == ["DONE 4 OBSCURED"] && mouse(browser).isEmpty : at(mouse(browser).last) == spot)
+    }
+    // On a page of a broken size, scrolled by a fraction of a pixel, the last pixels would be clicked outside of it.
+    for (size, across, down, given, fits) in [((800.6, 600.0), 0.2, 0.0, "799 10", false), ((800.6, 600.0), 0.5, 0.0, "799 10", true),
+                                              ((800.0, 600.6), 0.0, 0.2, "10 599", true), ((800.0, 599.4), 0.0, 0.2, "10 599", false),
+                                              ((800.0, 599.4), 0.0, 0.7, "10 599", true)] {
+        let (browser, _, session) = plain()
+        (browser.size, browser.across, browser.scroll) = (size, across, down)
+        expect(session.run("picture h1").last == "DONE 3 OK")
+        expect(session.run("point h1 \(given)") == (fits ? ["CLICKED", "DONE 4 OK"] : ["DONE 4 OBSCURED"]))
+        expect(browser.count("Input.") == (fits ? 3 : 0))
+    }
+    // Sizes that do not belong together are not guessed at, and neither is a zoomed page.
+    for (shot, size, zoom) in [((800, 600), (800.0, 599.0), 1.0 as Any?), ((800, 600), (785, 600), 1), ((800, 600), (1601, 1201), 1),
+                               ((3300, 2475), (800, 600), 1), ((800, 600), (0, 600), 1), ((800, 600), (800, 0), 1),
+                               ((800, 600), (-800, -600), 1), ((800, 600), (0.5, 0.375), 1), ((800, 600), (800, 600), 1.1),
+                               ((800, 600), (800, 600), nil), ((800, 600), (800, 600), "1")] {
+        let (browser, _, session) = plain()
+        browser.shot = png(shot.0, shot.1).base64EncodedString()
+        browser.size = size
+        browser.view["zoom"] = zoom
+        expect(session.run("picture h1").last == "DONE 3 OK")
+        expect(session.run("point h1 10 10") == ["DONE 4 OBSCURED"])
+        expect(browser.count("Input.") == 0 && browser.count("DOM.getNodeForLocation") == 0)
+    }
+    // The window must still show what the picture shows.
+    for change in ["scrolled", "scrolled across", "wider", "taller", "zoomed", "document", "no document", "two documents", "pinched"] {
+        let (browser, _, session) = pictured()
+        switch change {
+        case "scrolled": browser.scroll = 1
+        case "scrolled across": browser.across = 1
+        case "wider": browser.size.width = 801
+        case "taller": browser.size.height = 601
+        case "zoomed": browser.view["zoom"] = 1.1
+        case "document": browser.nodes[0]["backendDOMNodeId"] = 2
+        case "no document": browser.nodes[0]["role"] = ["value": "generic"]
+        case "two documents": browser.nodes.append(ax("99", "RootWebArea", "Page", backend: 99, parent: nil))
+        default: browser.view["scale"] = 2
+        }
+        expect(session.run("point h1 10 10") == [change == "pinched" ? "DONE 4 OBSCURED" : "DONE 4 STALE"])
+        expect(browser.count("Input.") == 0 && browser.count("DOM.getNodeForLocation") == 0 && !session.over)
+    }
+    // A picture during which the page moved, or of which it cannot be told what it shows, is only to look at: also
+    // when an earlier one could be clicked on.
+    for change in ["scrolled", "document", "layout fails", "pinched", "no root", "two roots", "loose root", "odd root", "null parent"] {
+        let (browser, seat, session) = pictured()
+        switch change {
+        case "scrolled": browser.hooks["Page.captureScreenshot"] = { browser, _ in browser.scroll = 5 }
+        case "document": browser.hooks["Page.captureScreenshot"] = { browser, _ in browser.nodes[0]["backendDOMNodeId"] = 2 }
+        case "layout fails": browser.fail = ["Page.getLayoutMetrics"]
+        case "pinched": browser.view["scale"] = 2
+        case "no root": browser.nodes[0]["role"] = ["value": "generic"]
+        case "two roots": browser.nodes.append(ax("99", "RootWebArea", "Page", backend: 99, parent: nil))
+        case "loose root": browser.nodes[0]["backendDOMNodeId"] = nil
+        case "odd root": browser.nodes[0]["parentId"] = 7
+        default: browser.nodes[0]["parentId"] = NSNull()
+        }
+        expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/2.png", "DONE 4 OK"] && seat.kept.count == 2)
+        // The last page state is steady: only the picture's own record decides.
+        expect(session.run("point h1 10 10") == (change == "null parent" ? ["CLICKED", "DONE 5 OK"] : ["DONE 5 STALE"]))
+        browser.hooks = [:]
+        browser.fail = []
+        browser.view["scale"] = 1
+        browser.nodes.removeAll { $0["nodeId"] as? String == "99" }
+        browser.nodes[0] = ax("1", "RootWebArea", "Page", backend: 1, parent: nil)
+        expect(session.run("picture h1").last == "DONE 6 OK" && session.run("point h1 10 10") == ["CLICKED", "DONE 7 OK"])
+    }
+    // A picture that was not stored changes nothing: the earlier one is still the latest.
+    for trouble in ["refused", "unstored", "no capture"] {
+        let (browser, seat, session) = pictured()
+        browser.shot = png(400, 300).base64EncodedString()
+        if trouble == "refused" { browser.dom[8] = element("INPUT", 8, ["type", "password"]) }
+        if trouble == "unstored" { seat.keeps = false }
+        if trouble == "no capture" { browser.fail = ["Page.captureScreenshot"] }
+        expect(session.run("picture h1").last?.hasSuffix("OK") == false)
+        expect(session.run("point h1 700 500") == ["CLICKED", "DONE 5 OK"] && at(mouse(browser).last) == [700, 500])
+    }
+    // A connection that closes while a picture is measured ends the session, whatever else was read.
+    do {
+        let (browser, seat, session) = plain()
+        browser.hooks["Page.getLayoutMetrics"] = { browser, _ in browser.closed = true }
+        expect(session.run("picture h1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over && seat.kept == [])
+    }
+    // Also when it closes in the look after the capture: the picture is there, and is not stored.
+    do {
+        let (browser, seat, session) = plain()
+        browser.hooks["Page.getLayoutMetrics"] = { browser, _ in if browser.count("Page.getLayoutMetrics") == 2 { browser.closed = true } }
+        expect(session.run("picture h1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over)
+        expect(browser.count("Page.captureScreenshot") == 1 && seat.kept == [])
+    }
+    // A picture that is removed because newer ones came is not clicked on any more; the newer ones are.
+    do {
+        let (browser, seat, session) = pictured()
+        browser.order.append("T2")
+        browser.pages["T2"] = ("https://example.com/two", nil)
+        expect(session.run("hold https://example.com/two").first == "HELD h2")
+        for _ in 1...7 { expect(session.run("picture h2").last?.hasSuffix("OK") == true) }
+        expect(seat.dropped == [] && session.run("point h1 10 10") == ["CLICKED", "DONE 12 OK"])
+        expect(session.run("picture h2").last == "DONE 13 OK" && seat.dropped == ["/pictures/1.png"])
+        expect(session.run("point h1 10 10") == ["DONE 14 STALE"])
+        browser.frameID = "T2"
+        expect(session.run("point h2 10 10") == ["CLICKED", "DONE 15 OK"])
+    }
+    // What is in a frame is another document.
+    for frame in ["F2", "", 7, nil] as [Any?] {
+        let (browser, _, session) = pictured()
+        browser.frameID = frame
+        expect(session.run("point h1 10 10") == ["DONE 4 IN_FRAME"] && browser.count("Input.") == 0)
+    }
+    for owner in ["IFRAME", "frame", "OBJECT", "EMBED", "FENCEDFRAME", "PORTAL"] {
+        for place in [70, 7] {
+            let (browser, _, session) = pictured()
+            browser.dom[place] = element(owner, place)
+            expect(session.run("point h1 10 10") == ["DONE 4 IN_FRAME"] && browser.count("Input.") == 0)
+        }
+    }
+    // Nothing at the spot.
+    for hit in [nil, 0] as [Int?] {
+        let (browser, _, session) = pictured()
+        browser.hit = hit
+        expect(session.run("point h1 10 10") == [hit == nil ? "DONE 4 OBSCURED" : "DONE 4 OPENS_TAB"] && browser.count("Input.") == 0)
+    }
+    // Whatever would open a tab, at the spot or anywhere around it, and also through a label or an image map. It is
+    // never opened instead, not even a link to the same site.
+    let opening = [element("A", 0, ["href", "/more", "target", "_blank"]), element("AREA", 0, ["target", "x"]), element("FORM", 0, ["target", "_blank"]),
+                   element("BUTTON", 0, ["formtarget", "_blank"]), element("INPUT", 0, ["type", "submit", "formtarget", "_blank"]),
+                   element("INPUT", 0, ["type", "image", "form", "f"]), element("BUTTON", 0, ["form", "elsewhere"]),
+                   element("LABEL", 0), element("LABEL", 0, ["for", "x"]), element("IMG", 0, ["usemap", "#m"])]
+    for node in opening {
+        for place in [70, 7] {
+            let (browser, _, session) = pictured()
+            browser.nodes[1]["properties"] = [["name": "url", "value": ["value": "https://example.com/more"]]]
+            browser.dom[place] = node
+            expect(session.run("point h1 10 10") == ["DONE 4 OPENS_TAB"])
+            expect(browser.count("Input.") == 0 && browser.count("Target.createTarget") == 0 && !session.over)
+        }
+    }
+    // The same kinds of element that stay in the tab are clicked.
+    for node in [element("A", 7, ["href", "/more"]), element("FORM", 7, ["target", "_self"]), element("BUTTON", 7, ["type", "button", "form", "f"]),
+                 element("CANVAS", 7), element("IMG", 7)] {
+        let (browser, _, session) = pictured()
+        browser.dom[7] = node
+        expect(session.run("point h1 10 10") == ["CLICKED", "DONE 4 OK"])
+    }
+    // A spot whose surroundings cannot be followed to the top of the page proves nothing.
+    for change in ["broken", "loop", "wrong top", "odd parent", "undescribed"] {
+        let (browser, _, session) = pictured()
+        switch change {
+        case "broken": browser.nodes[1]["parentId"] = "nowhere"
+        case "loop": browser.nodes[1]["parentId"] = "20"
+        case "wrong top": browser.nodes[1]["parentId"] = nil
+        // (The root's own number: only a shape that means "no parent" ends the walk.)
+        case "odd parent": (browser.nodes[1]["parentId"], browser.nodes[1]["backendDOMNodeId"]) = (7, 1)
+        default: browser.dom[7] = nil
+        }
+        expect(session.run("point h1 10 10") == [change == "undescribed" ? "DONE 4 STALE" : "DONE 4 OPENS_TAB"])
+        expect(browser.count("Input.") == 0 && !session.over)
+    }
+    // 256 steps are followed, not one more.
+    for (steps, reply) in [(256, ["CLICKED", "DONE 4 OK"]), (257, ["DONE 4 OPENS_TAB"])] {
+        let (browser, _, session) = pictured()
+        for step in 1..<steps { browser.nodes.append(ax("d\(step)", "generic", parent: step == 1 ? "1" : "d\(step - 1)")) }
+        browser.nodes.append(ax("deep", "Canvas", backend: 5, parent: "d\(steps - 1)"))
+        browser.nodes.removeAll { $0["nodeId"] as? String == "5" }
+        browser.hit = 5
+        expect(session.run("point h1 10 10") == reply)
+    }
+    // A document inside the page (a frame's) is not a second page.
+    do {
+        let (browser, _, session) = plain()
+        browser.nodes.insert(ax("99", "RootWebArea", "Framed", backend: 99, parent: "5"), at: 0)
+        expect(session.run("picture h1").last == "DONE 3 OK" && session.run("point h1 10 10") == ["CLICKED", "DONE 4 OK"])
+    }
+    // A node `observe` does not list, because the page hides it from the tree, is still a place on the page.
+    do {
+        let (browser, _, session) = pictured()
+        browser.hit = 5
+        expect(session.run("point h1 10 10") == ["CLICKED", "DONE 4 OK"])
+    }
+    // The tab is proved again right before the mouse: a page that left while it was looked at gets nothing.
+    for (change, outcome) in [("left", "LEFT_SITE"), ("closed", "TAB_GONE")] {
+        let (browser, _, session) = pictured()
+        browser.hooks["DOM.getNodeForLocation"] = { browser, _ in
+            if change == "left" { browser.pages["T1"]?.url = "https://other.example/app" } else { browser.pages["T1"] = nil }
+        }
+        expect(session.run("point h1 10 10") == ["DONE 4 \(outcome)"] && browser.count("Input.") == 0)
+    }
+    // A closed connection is reported as that, also where a failure alone would be something milder.
+    for method in ["DOM.getNodeForLocation", "DOM.describeNode", "Page.getLayoutMetrics"] {
+        let (browser, _, session) = pictured()
+        browser.hooks[method] = { browser, _ in browser.closed = true }
+        expect(session.run("point h1 10 10") == ["DONE 4 CHROME_UNAVAILABLE"] && session.over && browser.count("Input.") == 0)
+    }
+    // A window that comes after the reply is closed like after any other click.
+    do {
+        let (browser, seat, session) = pictured()
+        expect(session.run("point h1 10 10") == ["CLICKED", "DONE 4 OK"])
+        seat.clock = 0.2
+        popup(browser)
+        seat.front = 45
+        session.tick()
+        expect(closedTabs(browser) == ["P1"] && seat.activated == [900] && session.over && session.verdict)
+    }
+}
+
 func pictureChecks() {
     // The size of a PNG comes from its first chunk, and only from one that is shaped as it must be.
     expect(pngSize(png()).map { [$0.width, $0.height] } == [800, 600] && pngSize(png(20_000, 1, more: 9)) != nil)
@@ -1596,13 +1891,13 @@ func pictureChecks() {
         seat.clock = 100
         let start = browser.sent.count
         expect(session.run("picture h1") == ["PICTURE 800 600 /pictures/1.png", "DONE 3 OK"])
-        let look = ["Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode"]
+        let look = ["Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "Page.getLayoutMetrics"]
         expect(browser.names(from: start) == look + ["Page.captureScreenshot"] + look)
-        let capture = browser.sent[start + 3]
+        let capture = browser.sent[start + 4]
         expect(capture.params.count == 1 && capture.params["format"] as? String == "png" && capture.session == "s-T1")
         expect(seat.kept == [png()] && seat.dropped == [] && session.watchEnd == nil && seat.activated == [])
         // The capture has 5 s; the looks before and after have the command's 15.
-        expect(Array(browser.deadlines.suffix(7)) == [115, 115, 115, 105, 115, 115, 115])
+        expect(Array(browser.deadlines.suffix(9)) == [115, 115, 115, 115, 105, 115, 115, 115, 115])
     }
     // Near the end of a command's time the capture gets what is left, never more.
     do {
@@ -1610,7 +1905,7 @@ func pictureChecks() {
         seat.clock = 100
         browser.hooks["Accessibility.getFullAXTree"] = { _, _ in if seat.kept.isEmpty, seat.clock == 100 { seat.clock = 112 } }
         expect(session.run("picture h1").last == "DONE 3 OK")
-        expect(Array(browser.deadlines.suffix(7)) == [115, 115, 115, 115, 115, 115, 115])
+        expect(Array(browser.deadlines.suffix(9)) == [Double](repeating: 115, count: 9))
     }
     // Refused before the capture is asked for: a protected field that holds a value, however it is marked, more
     // fields than are asked about, a field that cannot be asked about.

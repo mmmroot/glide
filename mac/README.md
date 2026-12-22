@@ -73,12 +73,13 @@ It needs Chrome's remote debugging to be switched on already (`chrome://inspect/
 | `type h1 4 some text` | Replaces the content of text field 4. | `TYPED` |
 | `key h1 Enter` | Enter, Tab, Escape, Backspace, Space, ArrowLeft/Up/Right/Down, PageUp, PageDown, Home or End. | `PRESSED` |
 | `picture h1` | Takes a picture of the tab's page area, as it is drawn right now, and stores it as a PNG file. | `PICTURE <width> <height> <path>` |
+| `point h1 640 360` | Clicks the spot at that pixel (from the left, from the top, starting at 0) of the latest picture of the tab. | `CLICKED` |
 | `close h1` | Closes a tab this session opened; a held tab is only let go. | `CLOSED` or `RELEASED` |
 | `quit` | Closes the tabs this session opened and disconnects. End of input does the same. | |
 
 Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` is a public HTTPS address under the same rules as the other routes, or `http://127.0.0.1:<port>/…` for an offline fixture. To drive a session from separate shell commands, or with the screen locked, use a kept session (below).
 
-`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt, a script popup and a popup that opens 0.2 s after the click, on loopback only, and under `/canvas/` a page that draws its state (frames, timer ticks, clicks, keys) on a canvas, with `/secret/` and `/card/` pages whose password and card fields are already filled (with made-up values).
+`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt, a script popup and a popup that opens 0.2 s after the click, on loopback only, and under `/canvas/` a page that draws its state (frames, timer ticks, clicks, keys) on a canvas and has places to try point clicks on (a canvas, two frames, a new-tab link), with `/secret/` and `/card/` pages whose password and card fields are already filled (with made-up values).
 
 ### Pictures
 
@@ -91,6 +92,17 @@ Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` 
 - `INCOMPLETE`: Chrome did not answer within 5 seconds, or what it sent is not a PNG of at most 16 MiB and 20000 pixels a side. Nothing is stored and the session goes on. A picture of more than about 48 MiB cannot be received at all and ends the session (`CHROME_UNAVAILABLE`); a page area would have to be far larger than a screen for that.
 - **What the check does not see.** Text a page shows outside form fields (a balance, a message, a recovery code printed on the page) is in the picture as it is in `observe`'s text. A field inside a frame from another site is not in the tab's accessibility tree and is not checked.
 
+### Clicking at a point of a picture
+
+`point h1 X Y` clicks what a picture shows and `observe` cannot list. A control that `observe` lists is clicked by its number (`click`), not by a point: only then is it checked to be the control the operator read.
+
+- **It needs a picture.** X and Y are pixels of the latest picture of that tab. `STALE`: there is none, it was removed because eight newer ones were taken, or the page has since scrolled, the window changed size, or another document was loaded; take a new picture. Several points of one picture can be clicked as long as none of that happens. The same answer follows a picture during which the page moved. `INVALID_REQUEST`: the pixel is outside the picture.
+- **What the page draws can have changed.** A game or an animation goes on after the picture. Glide checks that the picture shows the same part of the same page, not that the same thing is still drawn at the spot.
+- **The same guards as `click`**: the tab is proved on its origin right before the click, and a window it opens is closed as described under Limits. What is at the spot, and everything around it, must not open a new tab: a new-tab link, form or button there is `OPENS_TAB`, and is not opened in a Glide tab either. So are a label and an image map, which pass a click on to a control somewhere else, and a spot that cannot be followed to the top of the page's accessibility tree.
+- **Never into a frame.** A click at a point would reach into an embedded frame, whose content is another document and perhaps another site's: `IN_FRAME`.
+- `OBSCURED`: nothing is at the spot, the page is zoomed (in Chrome or by pinching), or the picture's size does not fit the page area's.
+- Measured with Chrome 159 on a display that shows one page pixel per display pixel, and with a display scale of 2 emulated in the tab; not on a real display with another scale, nor with scroll bars that are always shown.
+
 ### Kept session: separate commands, and a locked screen
 
 Chrome's "Allow remote debugging?" window cannot be answered while the screen is locked, so a session cannot start then. A session that is already connected keeps working. `serve` is such a session, kept open; `send` hands it one command and prints the reply.
@@ -102,7 +114,7 @@ echo 'observe h1' | build/glide-chrome send
 echo 'quit' | build/glide-chrome send                        # when the work is done
 ```
 
-- **What it exposes.** While `serve` runs, any program running as the owner can have Glide open or take any public HTTPS page, or any `http://127.0.0.1:<port>/` page, in the owner's signed-in Chrome, read its text, take pictures of it and click and type there, also while the screen is locked and nobody is watching, with no further prompt from Chrome. End it with `quit` when the work is done.
+- **What it exposes.** While `serve` runs, any program running as the owner can have Glide open or take any public HTTPS page, or any `http://127.0.0.1:<port>/` page, in the owner's signed-in Chrome, read its text, take pictures of it and click (also at any point of a picture) and type there, also while the screen is locked and nobody is watching, with no further prompt from Chrome. End it with `quit` when the work is done.
 - `serve` takes the same commands and gives the same replies as `session`, under the same rules. It is started by hand, never by Glide, and never restarts by itself. One Allow in Chrome covers it until it ends.
 - `send` reads one command line from standard input (at most 4096 bytes; never from its arguments, which other programs can see) and prints the reply. It exits 0 only when the reply ends `DONE <n> OK`. `NO_SESSION`: no `serve` is running. `INCOMPLETE`: the reply did not arrive whole within 40 seconds; the command may or may not have run, so `observe` before going on. `INVALID_REQUEST`: not one command line.
 - Only one `serve` runs at a time for a user. A second one answers `ALREADY_RUNNING` before it asks Chrome anything, so no window appears. `UNSAFE_FOLDER`: the folder below is not a real folder of this user with mode 0700, or something that is not `serve`'s own socket is in the socket's place; nothing is changed or removed.
@@ -116,6 +128,7 @@ echo 'quit' | build/glide-chrome send                        # when the work is 
 - **Leave the named site.** A handle remembers the scheme, host and port it was created on. Before every step, and again just before input is sent, the tab must still exist (`TAB_GONE`) on that origin (`LEFT_SITE`). `open` on a site that redirects to another host therefore answers `LEFT_SITE` on the next step; name the final host.
 - **Act on something that changed.** A control is used only while its role and name are what `observe` listed; otherwise `STALE`, and `observe` again.
 - **Click through a cover.** The control is scrolled into view first, also when the click is then refused. The click point must then lie inside the page area of the window and belong to the control itself; a banner or overlay on top, an embedded frame under the point, or a zoomed-in (pinched) page gives `OBSCURED`.
+- **Click at a point it has no current picture of, or in an embedded frame.** See "Clicking at a point of a picture".
 - **Type into protected or locked fields.** Password, one-time-code and card fields give `PROTECTED_FIELD` and their values are never printed; disabled and read-only fields, and a field that does not take focus, give `NOT_EDITABLE`. Text is limited to 2000 bytes without control characters.
 - **Click something that opens a new tab.** Any new tab or window makes Chrome come to the front, so a link, image-map area or form with a new-tab target is never clicked, whether it is the control, around it, or under the click point inside it. A link to the same origin is opened as a background tab instead and gets its own handle; anything else is `OPENS_TAB`. So is a submit button tied by a `form` attribute to a form elsewhere in the page, because that form's target is not looked up, and a control more than 256 levels deep. Use `open` with the address if you want it.
 - **Show pickers or prompts.** File pickers are suppressed (`FILE_PICKER_BLOCKED`) and script prompts are dismissed (`DIALOG_DISMISSED`); a leave-page prompt is accepted only when closing a tab the session opened.
