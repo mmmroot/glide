@@ -1391,6 +1391,11 @@ func textChecks() {
         browser.hooks["DOM.getContentQuads"] = nil
         let then = browser.sent.count
         expect(session.run("picture h1") == ["DONE 9 READ_INSTEAD"] && browser.names(from: then).filter { $0 == "DOM.getContentQuads" }.count == 50)
+        // A Chrome that is gone is not asked about the next one.
+        browser.hooks["DOM.getContentQuads"] = { browser, _ in browser.closed = true }
+        let last = browser.sent.count
+        expect(session.run("picture h1") == ["DONE 10 CHROME_UNAVAILABLE"] && session.over)
+        expect(browser.names(from: last).last == "DOM.getContentQuads" && browser.refused == 0)
     }
     // What a taken frame draws counts for the picture of its tab, and a frame has none of its own.
     do {

@@ -878,8 +878,8 @@ final class Session {
                 quiet = desk.now() - since >= 0.25 && !next.lines.isEmpty && (new || desk.now() - begun >= 2)
             } catch Outcome.incomplete where !link.closed && desk.now() - begun < 5 {
                 // A page that is just being loaded cannot be read for a moment. It is not quiet either.
-                desk.pause(0.1)
                 since = desk.now()
+                if now == nil { desk.pause(0.1) }
             }
         }
         _ = try prove(handle)
