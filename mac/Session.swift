@@ -52,6 +52,64 @@ func sessionAddress(_ raw: String, debugPort: Int) throws -> Origin {
 }
 
 // Chrome's own record of its debugging endpoint: a port line and a browser path line.
+// How long the session loop may sleep: not at all once the idle limit has passed, and only briefly while a window
+// check is still owed.
+func nextWait(now: TimeInterval, watchEnd: TimeInterval?, idleDeadline: TimeInterval) -> TimeInterval? {
+    guard now < idleDeadline else { return nil }
+    guard let watchEnd else { return idleDeadline - now }
+    return min(max(0.01, min(0.05, watchEnd - now)), idleDeadline - now)
+}
+
+// macOS can answer that an application is not running for a moment after another program starts (measured: back
+// within 8 ms). Only that answer is tried again, for a short time, and every try is the whole check.
+func retrying<T>(until limit: TimeInterval, now: () -> TimeInterval, turn: () -> Void, _ check: () throws -> T) throws -> T {
+    var attempt = 0
+    while true {
+        attempt += 1
+        do { return try check() } catch Outcome.identity where attempt < 200 && now() < limit { turn() }
+    }
+}
+
+// The re-check of a running session looks for the instance it validated at the start. Other processes that carry
+// Chrome's bundle id are not that instance and are ignored: the connection goes to a port that instance owns.
+final class Asked<T>: @unchecked Sendable {
+    let lock = NSLock()
+    var value: T?
+    var withdrawn = false
+}
+
+// Puts a question on a run loop and waits for the answer. One that does not come in time is nil, and the question
+// is withdrawn: it is never asked later, when nobody is waiting for it any more.
+func asked<T>(on loop: CFRunLoop, within limit: TimeInterval, _ ask: @escaping () -> T) -> T? {
+    let answer = Asked<T>(), done = DispatchSemaphore(value: 0)
+    CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+        answer.lock.lock()
+        defer { answer.lock.unlock() }
+        guard !answer.withdrawn else { return }
+        answer.value = ask()
+        done.signal()
+    }
+    CFRunLoopWakeUp(loop)
+    _ = done.wait(timeout: .now() + limit)
+    // Taking the lock waits for a question that is being answered right now, so its answer is not lost.
+    answer.lock.lock()
+    defer { answer.lock.unlock() }
+    answer.withdrawn = true
+    return answer.value
+}
+
+// How a send ended. An error means the connection is gone, whether or not the reading side has heard of it yet,
+// and also when it arrives just after the wait for it ended. No completion in time is the step's time running out.
+func sendOutcome(completed: Bool, failed: Bool) -> Outcome? {
+    failed ? .identity : !completed ? .incomplete : nil
+}
+
+func validatedInstance<T>(among candidates: [T], _ isValidated: (T) -> Bool) throws -> T {
+    let same = candidates.filter(isValidated)
+    guard same.count == 1 else { throw Outcome.identity }
+    return same[0]
+}
+
 func debugEndpoint(_ text: String) throws -> (port: Int, path: String) {
     let body = text.hasSuffix("\n") ? String(text.dropLast()) : text
     let lines = body.components(separatedBy: "\n")
@@ -109,6 +167,9 @@ final class Link {
     var managed = Set<String>()
     var notes = [String]()
     var leaving: String?
+    // Set when the wire says the connection is closed. From then on nothing is sent, and every call fails the same
+    // way, also where the caller ignores the failure of a single call.
+    private(set) var closed = false
     private let now: () -> TimeInterval
 
     init(_ wire: Wire, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
@@ -130,6 +191,15 @@ final class Link {
 
     func call(_ method: Method, _ params: Fields = [:], on session: String? = nil,
               until deadline: TimeInterval) throws -> Fields {
+        guard !closed else { throw Outcome.identity }
+        do { return try exchange(method, params, session, deadline) } catch Outcome.identity {
+            closed = true
+            throw Outcome.identity
+        }
+    }
+
+    private func exchange(_ method: Method, _ params: Fields, _ session: String?,
+                          _ deadline: TimeInterval) throws -> Fields {
         let id = try post(method, params, session, deadline)
         while true {
             let text = try wire.receive(until: deadline)
@@ -290,10 +360,16 @@ final class Session {
     private var issued = 0
     private var commands = 0
     private var deadline: TimeInterval = 0
-    // What the window check compares against: the app in front and the tabs that existed when the command began.
+    // What the window check compares against: the app in front when the last input command began, every tab seen
+    // so far (nothing until the first tab list), and for each held tab that got a step that ran page script, the
+    // time the 0.4 s after that step end.
     private var before: pid_t?
     private var known = Set<String>()
+    private var watched = [String: TimeInterval]()
+    // The loop found a window while no command was running and ended the session; the next command carries the news.
+    private(set) var verdict = false
     private(set) var over = false
+    var watchEnd: TimeInterval? { watched.values.max() }
 
     init(link: Link, desk: Desk, chrome: ProcessIdentity, debugPort: Int) {
         self.link = link
@@ -311,34 +387,79 @@ final class Session {
 
     func run(_ line: String) -> [String] {
         commands += 1
+        owed = false
         deadline = desk.now() + 15
-        link.notes = []
-        var reply: [String]
+        var reply = [String]()
         var outcome = "OK"
-        do {
-            guard !over else { throw Outcome.identity }
-            guard (try? desk.identity()) == chrome else { throw Outcome.identity }
-            reply = try step(line)
-        } catch {
-            reply = []
-            let reason = (error as? Outcome) ?? .incomplete
-            // A closed connection or another Chrome cannot be recovered from inside this session.
-            if reason == .identity { over = true }
-            outcome = reason.rawValue
+        if verdict {
+            verdict = false
+            outcome = Outcome.focusTaken.rawValue
+        } else {
+            do {
+                guard !over else { throw Outcome.identity }
+                guard (try? desk.identity()) == chrome else { throw Outcome.identity }
+                // Whatever an earlier step caused is dealt with first. `quit` tries as well: its cleanup must not
+                // depend on a tab list, but a Chrome that is gone is told nothing more.
+                if line == "quit" {
+                    do { try sweep() } catch Outcome.identity { throw Outcome.identity } catch {}
+                } else {
+                    try sweep()
+                }
+                reply = try step(line)
+            } catch {
+                reply = []
+                let reason = (error as? Outcome) ?? .incomplete
+                // A closed connection or another Chrome cannot be recovered from inside this session.
+                if reason == .identity { over = true }
+                outcome = reason.rawValue
+            }
+            // A step may take a closed connection for something milder; the session is over all the same.
+            if link.closed {
+                abandon()
+                reply = []
+                outcome = Outcome.identity.rawValue
+            }
         }
-        return reply + link.notes + ["DONE \(commands) \(outcome)"]
+        // Notes are taken here and not emptied earlier, so one made between commands is not lost.
+        let notes = link.notes
+        link.notes = []
+        return reply + notes + ["DONE \(commands) \(outcome)"]
     }
 
-    func shutdown() {
+    // The loop's own check ended the session and no command has reported it yet: a window that was found, or a
+    // Chrome or connection that is gone. The session loop goes on for the one command that reports it.
+    private(set) var owed = false
+
+    // The session loop calls this when it wakes with nothing to read while a window check is still owed.
+    func tick() {
+        guard !over, !watched.isEmpty else { return }
+        deadline = desk.now() + 2
+        defer { owed = over }
+        guard (try? desk.identity()) == chrome else { return abandon() }
+        do { try sweep() } catch Outcome.focusTaken { verdict = true } catch Outcome.identity { abandon() } catch {}
+    }
+
+    // Chrome is no longer the validated one: nothing more is sent to it.
+    private func abandon() {
+        handles = [:]
+        watched = [:]
+        over = true
+    }
+
+    // Releases every tab. A closed connection ends it at once: nothing more is sent and the caller hears of it.
+    func shutdown() throws {
         deadline = desk.now() + 5
+        defer {
+            link.leaving = nil
+            abandon()
+        }
         for handle in handles.values {
             link.leaving = handle.owned ? handle.channel : nil
-            _ = handle.owned ? try? link.call(.shut, ["targetId": handle.target], until: deadline)
-                             : try? link.call(.detach, ["sessionId": handle.channel], until: deadline)
+            do {
+                _ = handle.owned ? try link.call(.shut, ["targetId": handle.target], until: deadline)
+                                 : try link.call(.detach, ["sessionId": handle.channel], until: deadline)
+            } catch Outcome.identity { throw Outcome.identity } catch {}
         }
-        link.leaving = nil
-        handles = [:]
-        over = true
     }
 
     private func step(_ line: String) throws -> [String] {
@@ -348,7 +469,7 @@ final class Session {
         let fields = line.components(separatedBy: " ")
         switch (fields[0], fields.count) {
         case ("quit", 1):
-            shutdown()
+            try shutdown()
             return []
         case ("hold", 2):
             let origin = try sessionAddress(fields[1], debugPort: debugPort)
@@ -361,6 +482,8 @@ final class Session {
         case ("open", 2):
             let origin = try sessionAddress(fields[1], debugPort: debugPort)
             guard handles.count < 8 else { throw Outcome.arguments }
+            // The new tab must be told apart from the ones that exist, so those are read first.
+            _ = try tabs()
             return ["OPENED h\(try create(fields[1], origin))"]
         case ("observe", 2):
             let (id, handle) = try held(fields[1])
@@ -373,7 +496,7 @@ final class Session {
         case ("key", 3):
             let (_, handle) = try held(fields[1])
             guard let key = keys[fields[2]] else { throw Outcome.arguments }
-            try begin(handle)
+            begin()
             try send(handle) { try self.press(key, handle) }
             return ["PRESSED"]
         case ("close", 2):
@@ -397,13 +520,77 @@ final class Session {
         return (id, handle)
     }
 
-    private func tabs() throws -> [Tab] {
+    // The only reader of the tab list, and it always runs the window check on what it read.
+    private func tabs(at start: TimeInterval? = nil) throws -> [Tab] {
+        let start = start ?? desk.now()
         guard let list = try link.call(.targets, until: deadline)["targetInfos"] as? [Fields] else { throw Outcome.incomplete }
-        return list.compactMap {
+        let all: [Tab] = list.compactMap {
             guard $0["type"] as? String == "page", let id = $0["targetId"] as? String,
                   let url = $0["url"] as? String else { return nil }
             return Tab(id: id, url: url, opener: $0["openerId"] as? String)
         }
+        try settle(all, at: start)
+        return all
+    }
+
+    // A new tab that a held tab opened, seen by a check that started no later than 0.5 s after a step of ours in
+    // that tab, is closed, focus is handed back and the session ends. Tabs seen later are only remembered: they
+    // may be the owner's own.
+    private func settle(_ all: [Tab], at start: TimeInterval) throws {
+        // (The first read finds every tab new, and no step is watched yet.)
+        let fresh = all.filter { !known.contains($0.id) }
+        guard !fresh.isEmpty else { return }
+        known.formUnion(fresh.map(\.id))
+        let live = Set(watched.filter { start <= $0.value + 0.1 }.keys)
+        guard !live.isEmpty else { return }
+        let mine = fresh.filter { $0.opener.map(live.contains) == true }
+        let forward = desk.front() == chrome.pid && before != chrome.pid
+        guard !mine.isEmpty || forward else { return }
+        var note = "FOCUS NOT_ATTRIBUTED"
+        if !mine.isEmpty {
+            let limit = desk.now() + 2
+            for tab in mine {
+                do { _ = try link.call(.shut, ["targetId": tab.id], until: limit) } catch Outcome.identity {
+                    abandon()
+                    throw Outcome.identity
+                } catch {}
+            }
+            // Chrome comes to the front a moment after the new tab exists, and closing the tab does not stop it.
+            // Only this rare, session-ending path waits: for Chrome in front, at most 0.5 s.
+            if let before, before != chrome.pid {
+                let end = desk.now() + 0.5
+                while desk.front() != chrome.pid, desk.now() < end { desk.pause(0.01) }
+            }
+            // Closing can take a while: nothing is activated unless it is still the same Chrome.
+            guard (try? desk.identity()) == chrome else {
+                abandon()
+                throw Outcome.identity
+            }
+            note = "POPUP_CLOSED"
+            if desk.front() == chrome.pid, let before, before != chrome.pid {
+                note = desk.activate(before) ? "FOCUS RESTORED" : "FOCUS NOT_RESTORED"
+            }
+        }
+        link.notes.append(note)
+        try shutdown()
+        throw Outcome.focusTaken
+    }
+
+    // The check still owed for earlier steps: at the start of every command and on every idle wake. One timestamp,
+    // taken before the read, decides what is still watched.
+    private func sweep() throws {
+        let start = desk.now()
+        watched = watched.filter { start <= $0.value + 0.1 }
+        guard !watched.isEmpty else { return }
+        let limit = deadline
+        defer {
+            deadline = limit
+            // A check that started at or after the end of the 0.4 s was the last one for that tab.
+            let now = desk.now()
+            watched = watched.filter { start < $0.value && now <= $0.value + 0.1 }
+        }
+        deadline = start + 2
+        _ = try tabs(at: start)
     }
 
     // No step reaches a tab that is gone or that now shows another origin than the one the operator named.
@@ -445,6 +632,8 @@ final class Session {
     private func create(_ url: String, _ origin: Origin) throws -> Int {
         guard let target = try link.call(.create, ["url": url, "background": true], until: deadline)["targetId"] as? String
         else { throw Outcome.incomplete }
+        // A tab this session opens is never a window to close.
+        known.insert(target)
         return try adopt(target, origin, owned: true)
     }
 
@@ -497,9 +686,9 @@ final class Session {
 
     private func click(_ token: String, _ index: String) throws -> [String] {
         let (_, handle) = try held(token)
-        try begin(handle)
-        // Scrolling runs page script, so it comes first: nothing that is checked below can change before the click.
         let backend = try chosen(handle, index).backend
+        begin()
+        // Scrolling runs page script, so it comes first: nothing that is checked below can change before the click.
         let scrolled = try scripted(handle) {
             try self.link.call(.scroll, ["backendNodeId": backend], on: handle.channel, until: self.deadline)
         }
@@ -563,7 +752,8 @@ final class Session {
     private func type(_ token: String, _ index: String, _ value: String) throws -> [String] {
         let (_, handle) = try held(token)
         guard value.utf8.count <= 2000 else { throw Outcome.arguments }
-        try begin(handle)
+        begin()
+        _ = try prove(handle)
         let (element, node, _) = try locate(handle, index)
         guard editable.contains(element.role), !flag(node, "disabled"), !flag(node, "readonly") else { throw Outcome.notEditable }
         guard !protected(try describe(element.backend, handle).attributes) else { throw Outcome.protectedField }
@@ -598,61 +788,36 @@ final class Session {
         _ = try link.call(.key, up, on: handle.channel, until: deadline)
     }
 
-    // The guard around everything that runs page script. A command that sends input begins by proving the tab and
-    // noting which tabs exist and which app is in front.
-    private func begin(_ handle: Handle) throws {
-        before = desk.front()
-        known = Set(try prove(handle).map(\.id))
-    }
-
-    // Reads the tabs again. A window the held tab opened is closed, focus is handed back and the session ends.
-    // With `proving`, the tab must also still be on the origin the operator named.
-    private func settle(_ handle: Handle, proving: Bool) throws {
-        let current = try tabs()
-        let fresh = current.filter { !known.contains($0.id) }
-        let mine = fresh.filter { $0.opener == handle.target }
-        let forward = !fresh.isEmpty && desk.front() == chrome.pid && before != chrome.pid
-        known.formUnion(fresh.map(\.id))
-        if !mine.isEmpty || forward {
-            var note = "FOCUS NOT_ATTRIBUTED"
-            if !mine.isEmpty {
-                for tab in mine { _ = try? link.call(.shut, ["targetId": tab.id], until: deadline) }
-                note = "POPUP_CLOSED"
-                if forward, let before { note = desk.activate(before) ? "FOCUS RESTORED" : "FOCUS NOT_RESTORED" }
-            }
-            shutdown()
-            link.notes.append(note)
-            throw Outcome.focusTaken
-        }
-        if proving { try check(handle, current) }
-    }
+    // An input command notes which app is in front. The sweep at its start has already dealt with anything an
+    // earlier step caused, against the earlier value, so this one is never carried over from an older command.
+    private func begin() { before = desk.front() }
 
     // One exchange that runs page script before the input (scrolling, focusing). The tab is proved as the last
     // exchange before it, and whether or not it succeeds, the window check and the proof follow at once, before
     // anything else is read or sent.
     private func scripted<T>(_ handle: Handle, _ exchange: () throws -> T) throws -> Result<T, Error> {
-        try settle(handle, proving: true)
+        _ = try prove(handle)
         let result = Result { try exchange() }
+        watched[handle.target] = desk.now() + 0.4
         if case .failure(let error) = result, (error as? Outcome) == .identity { throw error }
         // The check must not be lost because the exchange used up the command's time; the rest of the command
         // gets no extra time.
         let limit = deadline
         defer { deadline = limit }
         deadline = max(deadline, desk.now() + 2)
-        try settle(handle, proving: true)
+        _ = try prove(handle)
         return result
     }
 
-    // The input itself: the check and the proof are the last exchange before it, and the window check follows it.
+    // The input itself: the check and the proof are the last exchange before it, and one window check follows it.
+    // The reply does not wait out the 0.4 s: the session loop keeps checking (`tick`).
     private func send(_ handle: Handle, _ input: () throws -> Void) throws {
-        try settle(handle, proving: true)
+        _ = try prove(handle)
         let sent = Result { try input() }
+        watched[handle.target] = desk.now() + 0.4
         if case .failure(let error) = sent, (error as? Outcome) == .identity { throw error }
         deadline = max(deadline, desk.now() + 2)
-        for _ in 0..<8 {
-            desk.pause(0.05)
-            try settle(handle, proving: false)
-        }
+        _ = try tabs()
         try sent.get()
     }
 }
