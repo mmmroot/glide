@@ -62,7 +62,7 @@ Limits: at most 64 windows and 64 matches, an 18 second budget, no page content,
 build/glide-chrome session
 ```
 
-It needs Chrome's remote debugging to be switched on already (`chrome://inspect/#remote-debugging`); Glide never switches it on. Chrome then shows "Allow remote debugging?" for the connection. That window comes to the front, and the owner clicks Allow; Glide never presses it. `READY` is printed once Chrome accepts. With no click within two minutes the result is `DEBUGGING_UNAVAILABLE`; cancel Chrome's window if it is still open. One Allow covers the whole session, so keep one session for a task instead of starting many.
+It needs Chrome's remote debugging to be switched on already (`chrome://inspect/#remote-debugging`); Glide never switches it on. Chrome then shows "Allow remote debugging?" for the connection. That window comes to the front and waits for Allow, from the owner or from an operator the owner has told to answer it; Glide never presses it. `READY` is printed once Chrome accepts. With no click within two minutes the result is `DEBUGGING_UNAVAILABLE`; cancel Chrome's window if it is still open. One Allow covers the whole session, so keep one session for a task instead of starting many.
 
 | Command | What it does | Reply |
 |---|---|---|
