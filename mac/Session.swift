@@ -281,13 +281,13 @@ private func states(_ node: Fields) -> String {
     let words = ["checked": ["true": "checked", "false": "unchecked", "mixed": "mixed"],
                  "pressed": ["true": "pressed", "false": "unpressed", "mixed": "mixed"],
                  "expanded": ["true": "expanded", "false": "collapsed"], "selected": ["true": "selected"],
-                 "focused": ["true": "focused"], "invalid": ["true": "invalid", "grammar": "invalid", "spelling": "invalid"]]
+                 "invalid": ["true": "invalid", "grammar": "invalid", "spelling": "invalid"]]
     var said = [String: String]()
     for property in node["properties"] as? [Fields] ?? [] {
         guard let name = property["name"] as? String, let value = (property["value"] as? Fields)?["value"] else { continue }
         said[name] = words[name]?[value as? String ?? ((value as? Bool).map { $0 ? "true" : "false" } ?? "")]
     }
-    return ["checked", "pressed", "expanded", "selected", "invalid", "focused"].compactMap { said[$0].map { " " + $0 } }.joined()
+    return ["checked", "pressed", "expanded", "selected", "invalid"].compactMap { said[$0].map { " " + $0 } }.joined()
 }
 
 private func attributes(_ node: Fields) -> [String: String] {
@@ -358,6 +358,7 @@ func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> [Line] {
                 }
                 entry += states(node)
                 if flag(node, "disabled") { entry += " disabled" }
+                if flag(node, "focused") { entry += " focused" }  // The last word: `changes` looks for it there.
                 lines.append(Line(text: entry, element: Element(backend: backend, role: role, name: raw)))
                 within = true
             } else if role == "heading" {
@@ -863,8 +864,8 @@ final class Session {
     private func changes(_ token: String) throws -> [String] {
         let (id, handle) = try held(token), begun = desk.now()
         guard let old = handle.reading else { throw Outcome.stale }
-        func words(_ reading: Reading) -> [String] {
-            reading.lines.map { $0.text.hasSuffix(" focused") ? String($0.text.dropLast(8)) : $0.text }
+        func words(_ reading: Reading) -> [Line] {
+            reading.lines.map { $0.text.hasSuffix(" focused") ? Line(text: String($0.text.dropLast(8)), element: $0.element) : $0 }
         }
         var now: Reading?, since = begun, quiet = false
         while !quiet, now == nil || desk.now() - begun < 5 {
@@ -876,8 +877,9 @@ final class Session {
                 let new = next.root != old.root || words(next) != words(old)
                 quiet = desk.now() - since >= 0.25 && !next.lines.isEmpty && (new || desk.now() - begun >= 2)
             } catch Outcome.incomplete where !link.closed && desk.now() - begun < 5 {
-                // A page that is just being loaded cannot be read for a moment.
+                // A page that is just being loaded cannot be read for a moment. It is not quiet either.
                 desk.pause(0.1)
+                since = desk.now()
             }
         }
         _ = try prove(handle)
@@ -974,8 +976,13 @@ final class Session {
             queue += (node["children"] as? [Fields] ?? []) + (node["shadowRoots"] as? [Fields] ?? [])
             if let inner = node["contentDocument"] as? Fields { queue.append(inner) }
         }
-        return found.prefix(50).contains { backend in
-            let quads = (try? link.call(.quads, ["backendNodeId": backend], on: part.channel, until: deadline))?["quads"] as? [[Double]] ?? []
+        // So many are not asked about one by one: that page draws.
+        if found.count > 50 { return true }
+        return try found.contains { backend in
+            let answer = try? link.call(.quads, ["backendNodeId": backend], on: part.channel, until: deadline)
+            // Chrome refuses the question for a hidden one. Without the time to ask, nothing is known.
+            guard answer != nil || desk.now() < deadline else { throw Outcome.incomplete }
+            let quads = answer?["quads"] as? [[Double]] ?? []
             return quads.contains { quad in
                 let across = stride(from: 0, to: quad.count, by: 2).map { quad[$0] }, down = stride(from: 1, to: quad.count, by: 2).map { quad[$0] }
                 return (across.max() ?? 0) - (across.min() ?? 0) >= 32 && (down.max() ?? 0) - (down.min() ?? 0) >= 32

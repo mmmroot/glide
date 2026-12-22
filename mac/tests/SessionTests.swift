@@ -1248,6 +1248,21 @@ func textChecks() {
         browser.nodes = page([one, two, ax("5", "StaticText", "It came")])
         let start = seat.clock
         expect(session.run("changes h1") == ["- [1] button \"One\" focused", "+ [1] button \"One\"", "DONE 4 OK"] && (2...2.2).contains(seat.clock - start))
+        // Also on a control that is disabled. Another control that looks the same is new.
+        browser.nodes = page([ax("2", "button", "One", backend: 7, props: ["focused": true, "disabled": true]), two])
+        expect(session.run("changes h1").contains("+ [1] button \"One\" disabled focused"))
+        browser.nodes = page([ax("2", "button", "One", backend: 7, props: ["disabled": true]), two])
+        var begun = seat.clock
+        expect(session.run("changes h1").count == 3 && (2...2.2).contains(seat.clock - begun))
+        browser.nodes = page([ax("2", "button", "One", backend: 9, props: ["disabled": true]), two])
+        begun = seat.clock
+        expect(session.run("changes h1") == ["- [1] button \"One\" disabled", "+ [3] button \"One\" disabled", "DONE 7 OK"] && seat.clock - begun < 0.4)
+        // A moment in which the page cannot be read is no quiet one.
+        browser.nodes = page([one, two])
+        begun = seat.clock
+        seat.paused = { browser.fail = (0.05..<0.25).contains(seat.clock - begun) ? ["Accessibility.getFullAXTree"] : [] }
+        expect(session.run("changes h1").last == "DONE 8 OK" && (0.45...0.65).contains(seat.clock - begun))
+        seat.paused = nil
         // A text that ends in the word is a text.
         browser.nodes = page([one, two, ax("5", "StaticText", "It came focused")])
         let then = seat.clock
@@ -1362,6 +1377,20 @@ func textChecks() {
         expect(session.run("picture h1 anyway").last == "DONE 3 OK" && session.run("picture h1").last == "DONE 4 OK")
         browser.nodes.removeAll { $0["nodeId"] as? String == "90" }
         expect(session.run("picture h1") == ["DONE 5 INCOMPLETE"] && seat.kept.count == 2)
+        // The place of a canvas: refused by Chrome it is a hidden one, but without an answer in time it is unknown.
+        browser.dom[1] = element("#document", 1, children: [element("CANVAS", 62)])
+        browser.fail = ["DOM.getContentQuads"]
+        expect(session.run("picture h1") == ["DONE 6 READ_INSTEAD"])
+        browser.hooks["DOM.getContentQuads"] = { _, _ in seat.clock += 20 }
+        expect(session.run("picture h1") == ["DONE 7 INCOMPLETE"] && !session.over && seat.kept.count == 2)
+        // More than fifty are not asked about.
+        browser.dom[1] = element("#document", 1, children: (100..<151).map { element("CANVAS", $0) })
+        let start = browser.sent.count
+        expect(session.run("picture h1").last == "DONE 8 OK" && !browser.names(from: start).contains("DOM.getContentQuads"))
+        browser.dom[1] = element("#document", 1, children: (100..<150).map { element("CANVAS", $0) })
+        browser.hooks["DOM.getContentQuads"] = nil
+        let then = browser.sent.count
+        expect(session.run("picture h1") == ["DONE 9 READ_INSTEAD"] && browser.names(from: then).filter { $0 == "DOM.getContentQuads" }.count == 50)
     }
     // What a taken frame draws counts for the picture of its tab, and a frame has none of its own.
     do {
