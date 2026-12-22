@@ -150,8 +150,10 @@ private func prepared(_ fd: Int32) {
 
 // A connected socket never blocks: measured on macOS 27, a `send` with MSG_DONTWAIT alone still waited for a
 // reader that never read.
-func unblocked(_ fd: Int32) {
-    _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+// False when the flag could not be set; such a socket is not used.
+func unblocked(_ fd: Int32) -> Bool {
+    let flags = fcntl(fd, F_GETFL)
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
 }
 
 // Waits until the descriptor can be read (or written), the deadline passes (nil) or the wait fails (nil).
@@ -239,7 +241,9 @@ func relay(_ line: String, to inbox: Inbox, within limit: TimeInterval = 35) -> 
 
 // The `serve` side: the lock that makes it the only one, and the socket.
 final class Kept: @unchecked Sendable {
+    private let parent: String
     private let folder: String
+    private let home: (device: dev_t, inode: ino_t)
     private let owner: uid_t
     private let lockFile: Int32
     private var listener: Int32 = -1
@@ -256,10 +260,13 @@ final class Kept: @unchecked Sendable {
     // it connects to Chrome, so a second one makes Chrome ask nothing.
     init(parent: String, owner: uid_t = getuid()) throws {
         folder = try keptFolder(parent: parent, create: true, owner: owner)
+        var info = stat()
+        guard lstat(folder, &info) == 0 else { throw Outcome.place }
+        home = (info.st_dev, info.st_ino)
+        self.parent = parent
         self.owner = owner
         lockFile = open(folder + "/serve.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lockFile >= 0 else { throw Outcome.place }
-        var info = stat()
         guard fstat(lockFile, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner else {
             close(lockFile)
             throw Outcome.place
@@ -272,7 +279,16 @@ final class Kept: @unchecked Sendable {
 
     // Binds the socket. A socket of this user left by an earlier `serve` is replaced, anything else is refused.
     // No umask is needed: the folder lets nobody else in before the socket exists.
+    // The folder is still the one checked at the start, and still passes every check. Chrome's Allow window can
+    // stand for two minutes between the two.
+    private func folderHolds() -> Bool {
+        var info = stat()
+        return (try? keptFolder(parent: parent, create: false, owner: owner)) == folder && lstat(folder, &info) == 0
+            && info.st_dev == home.device && info.st_ino == home.inode
+    }
+
     func listen() throws {
+        guard folderHolds() else { throw Outcome.place }
         var info = stat()
         if lstat(path, &info) == 0 {
             guard info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner, unlink(path) == 0 else { throw Outcome.place }
@@ -281,7 +297,10 @@ final class Kept: @unchecked Sendable {
         guard fd >= 0 else { throw Outcome.place }
         prepared(fd)
         // An `accept` after a `poll` must come back when the client is gone again, to see a stop.
-        unblocked(fd)
+        guard unblocked(fd) else {
+            close(fd)
+            throw Outcome.place
+        }
         var address = socketAddress(path)
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
@@ -301,8 +320,9 @@ final class Kept: @unchecked Sendable {
         state.lock()
         entry = mine
         state.unlock()
-        // `chmod` goes by name: afterwards the name must still be the same socket, now 0600.
-        guard chmod(path, 0o600) == 0, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner,
+        // The mode is set by name, never through a link: afterwards the name must still be the same socket, now
+        // 0600, in the same checked folder.
+        guard lchmod(path, 0o600) == 0, folderHolds(), lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == owner,
               info.st_dev == mine.device, info.st_ino == mine.inode, info.st_mode & 0o7777 == 0o600,
               Darwin.listen(fd, 8) == 0 else {
             end()
@@ -329,8 +349,7 @@ final class Kept: @unchecked Sendable {
             let client = Darwin.accept(listener, nil, nil)
             guard client >= 0 else { continue }
             prepared(client)
-            unblocked(client)
-            if sameUser(client, peer ?? owner), let bytes = readAll(client, limit: 4097, until: now() + reading, now: now),
+            if unblocked(client), sameUser(client, peer ?? owner), let bytes = readAll(client, limit: 4097, until: now() + reading, now: now),
                let line = requestLine(bytes), let reply = handle(line) {
                 _ = writeAll(client, Array((reply.joined(separator: "\n") + "\n").utf8), until: now() + writing, now: now)
             }
@@ -378,8 +397,7 @@ func sendKept(_ line: String, parent: String, owner: uid_t = getuid(), peer: uid
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
     }
     guard connected == 0, sameUser(fd, peer ?? owner) else { return none }
-    unblocked(fd)
-    guard writeAll(fd, Array((line + "\n").utf8), until: deadline, now: now), shutdown(fd, SHUT_WR) == 0,
+    guard unblocked(fd), writeAll(fd, Array((line + "\n").utf8), until: deadline, now: now), shutdown(fd, SHUT_WR) == 0,
           let bytes = readAll(fd, limit: 8 << 20, until: deadline, now: now),
           let text = String(bytes: bytes, encoding: .utf8) else { return cut }
     var lines = text.components(separatedBy: "\n")

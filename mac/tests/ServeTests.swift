@@ -22,6 +22,26 @@ func mode(_ path: String) -> mode_t? {
     return lstat(path, &info) == 0 ? info.st_mode : nil
 }
 
+func inode(_ path: String) -> ino_t? {
+    var info = stat()
+    return lstat(path, &info) == 0 ? info.st_ino : nil
+}
+
+// A socket file nobody listens on, as a `serve` that was killed leaves it.
+func leftSocket(_ path: String) -> ino_t? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    defer { close(fd) }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &address.sun_path) { room in
+        for (index, byte) in path.utf8.enumerated() { room[index] = byte }
+    }
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    return bound == 0 ? inode(path) : nil
+}
+
 let uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
 // A kept session's listener with its accepting thread.
@@ -380,6 +400,26 @@ func socketChecks() throws {
         try second.listen()
         second.end()
     }
+    // The folder is checked again when the socket is made: Chrome's Allow window can stand for two minutes between.
+    do {
+        let parent = shortFolder(), folder = parent + "/Glide"
+        defer { try? files.removeItem(atPath: parent) }
+        for change in ["mode", "replaced", "link", "parent"] {
+            let kept = try Kept(parent: parent)
+            // Nothing in the folder is touched once it fails the check: a socket left there stays as it is.
+            let left = leftSocket(folder + "/serve.sock")
+            expect(left != nil)
+            if change == "mode" { expect(chmod(folder, 0o755) == 0) }
+            if change == "replaced" { expect(rename(folder, folder + ".old") == 0 && mkdir(folder, 0o700) == 0) }
+            if change == "link" { expect(rename(folder, folder + ".real") == 0 && symlink(folder + ".real", folder) == 0) }
+            if change == "parent" { expect(chmod(parent, 0o777) == 0) }
+            rejects(.place) { try kept.listen() }
+            expect(Set(["", ".old", ".real"].compactMap { inode(folder + $0 + "/serve.sock") }) == [left!])
+            kept.end()
+            expect(chmod(parent, 0o700) == 0)
+            for name in ["", ".old", ".real"] { try? files.removeItem(atPath: folder + name) }
+        }
+    }
     // A socket left behind is replaced; anything else in its place is refused and left as it is.
     do {
         let parent = shortFolder(), path = parent + "/Glide/serve.sock"
@@ -503,6 +543,9 @@ func socketChecks() throws {
         let held = uptime()
         expect(ask("observe h1") == ["got observe h1 10", "DONE 1 OK"] && uptime() - held < 1.5)
         expect(gone.wait(timeout: .now() + 5) == .success)
+        // A client that connects and is gone at once is passed over; the next one is answered.
+        for _ in 0..<5 { expect(raw(parent, [], read: false, linger: 0) != nil) }
+        expect(ask("observe h1") == ["got observe h1 10", "DONE 1 OK"])
         // Two clients at once each get their own reply.
         let both = DispatchGroup(), answers = Asked<[[String]]>()
         answers.value = []
@@ -543,7 +586,8 @@ func socketChecks() throws {
         // A write to a socket nobody reads ends at its deadline.
         var ends2: [Int32] = [0, 0]
         expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends2) == 0)
-        unblocked(ends2[0])
+        expect(unblocked(ends2[0]) && fcntl(ends2[0], F_GETFL) & O_NONBLOCK != 0 && fcntl(ends2[1], F_GETFL) & O_NONBLOCK == 0)
+        expect(!unblocked(-1))
         let wrote = uptime()
         expect(!writeAll(ends2[0], [UInt8](repeating: 97, count: 4_000_000), until: uptime() + 0.3, now: uptime))
         expect(uptime() - wrote < 2)
