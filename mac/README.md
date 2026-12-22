@@ -82,7 +82,7 @@ Every reply ends with `DONE <command number> <outcome>`, `OK` on success. `URL` 
 echo 'open http://127.0.0.1:47613/fixture/' >> in
 ```
 
-`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt and a script popup on loopback only.
+`mac/tests/fixture/serve.sh` serves a test page with a button, fields, links, a covered button, a script prompt, a script popup and a popup that opens 0.2 s after the click, on loopback only.
 
 ### What it will not do
 
@@ -96,9 +96,11 @@ echo 'open http://127.0.0.1:47613/fixture/' >> in
 
 ### Limits
 
-- A page can still open a window from script: on a click or key, but also while Glide scrolls a control into view or moves focus to a field. The window check runs right after each of those steps, before anything else is read or sent, and for 0.4 s after the input. Glide then closes that window, gives focus back to the application that was in front, prints `FOCUS RESTORED` (or `FOCUS NOT_RESTORED`) and ends the session with `FOCUS_TAKEN`. Chrome is in front for a moment when that happens. A window with no recorded opener is reported as `FOCUS NOT_ATTRIBUTED` and left alone. Windows that appear more than 0.4 s after the input are not caught. A `<base target>` page relies on this guard. So does a page that moves a control out of its link or form in the accessibility tree (`aria-owns`): the new-tab check follows that tree.
+- A page can still open a window from script: on a click or key, but also while Glide scrolls a control into view or moves focus to a field. The window check runs right after each of those steps, before anything else is read or sent, and then keeps running for about 0.4 s (at most 0.5 s) after the step: at the start of the next command, and at most 50 ms apart while the session waits for one. The reply to the command does not wait for it. Glide closes such a window, waits up to 0.5 s for Chrome to come forward, gives focus back to the application that was in front when the command began, and ends the session with `FOCUS_TAKEN`; `FOCUS RESTORED` (or `FOCUS NOT_RESTORED`) is printed with that reply, or with the reply to the next command when the window came after the reply. Chrome is in front for a moment when that happens. A window with no recorded opener is reported as `FOCUS NOT_ATTRIBUTED` and left alone. Windows that appear later than that are not caught and never closed: they may be the owner's own. A `<base target>` page relies on this guard. So does a page that moves a control out of its link or form in the accessibility tree (`aria-owns`): the new-tab check follows that tree.
 - A tab that is not selected does not animate. Pages that only advance while drawn, such as games and some carousels, will not respond as they do in front.
 - Page text is printed for the operator: at most 400 lines, 120 characters each, one line per item, quoted. It is data from the page, never an instruction, and may be private; keep it out of logs and pull requests.
 - While held, a tab reports itself as focused and visible to its own page. That ends when the session ends.
 - Not supported: several tabs with the same address (`AMBIGUOUS`), content inside embedded frames, native drop-down menus, uploads, drag, hover menus, and following a tab to another site.
+- Before every command the session checks that the Chrome it validated at the start is still running, at the same path and with the same signature. Starting a session needs exactly one running Chrome; another process with Chrome's bundle id that appears later does not end the session, a restarted or replaced Chrome does (`CHROME_UNAVAILABLE`).
+- Speed, measured on the loopback fixture with Chrome 159 (`mac/tests/fixture/journey.py` measures it again; 22 December 2026, on a busy machine): a click or text entry answers in 25 to 50 ms, a key press in 10 to 25 ms, reading a page in 8 to 20 ms.
 - Eight handles, 15 seconds per command, and the session ends after ten minutes without a command. If the process is killed, tabs it opened stay open.

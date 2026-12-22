@@ -14,6 +14,7 @@
 <p><a href="../more/" target="_blank">New tab link</a></p>
 <div role="button" tabindex="0" style="display:inline-block"><a href="../more/" target="_blank">Wrapped link</a></div>
 <button id="pop" type="button">Script popup</button>
+<button id="late" type="button">Late popup</button>
 <button id="ask" type="button">Ask</button>
 <p role="status" aria-label="Asked" id="asked">0</p>
 <p><input type="file" aria-label="Upload"></p>
@@ -34,6 +35,7 @@ add.addEventListener('click', e => { count.textContent = ++n; trusted.textConten
 note.addEventListener('input', () => { echo.textContent = note.value; });
 addEventListener('keydown', e => { if (e.key.length > 1) keys.textContent += e.key + ' '; });
 pop.addEventListener('click', () => { window.open('../more/'); });
+late.addEventListener('click', () => { setTimeout(() => window.open('../more/'), 200); });
 ask.addEventListener('click', () => { confirm('Proceed?'); asked.textContent = ++a; });
 far.addEventListener('click', () => { farcount.textContent = ++f; });
 </script>
