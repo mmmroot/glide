@@ -1027,12 +1027,18 @@ func watchChecks() {
         CFRunLoopRunInMode(.defaultMode, 0.05, false)
         expect(count.value == 0)
         func fromAnotherThread(within limit: TimeInterval, _ ask: @escaping () -> Int) -> Int? {
-            Thread.detachNewThread {
-                let answer = asked(on: loop, within: limit, ask)
-                got.lock.lock()
-                got.value = answer
-                got.lock.unlock()
-                CFRunLoopStop(loop)
+            got.lock.lock()
+            got.value = nil
+            got.lock.unlock()
+            // The other thread starts from inside the loop, so the loop is running before its wait begins.
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+                Thread.detachNewThread {
+                    let answer = asked(on: loop, within: limit, ask)
+                    got.lock.lock()
+                    got.value = answer
+                    got.lock.unlock()
+                    CFRunLoopStop(loop)
+                }
             }
             CFRunLoopRunInMode(.defaultMode, 5, false)
             got.lock.lock()
@@ -1040,8 +1046,10 @@ func watchChecks() {
             return got.value
         }
         expect(fromAnotherThread(within: 5) { count.value! += 1; return 7 } == 7 && count.value == 1)
-        // An answer that is being given when the wait ends is not lost.
-        expect(fromAnotherThread(within: 0.05) { Thread.sleep(forTimeInterval: 0.3); return 9 } == 9)
+        // An answer that is being given when the wait ends is not lost. (On a machine too busy to start the
+        // question within the limit it is withdrawn instead, and then never asked.)
+        let late = fromAnotherThread(within: 0.05) { count.value! += 1; Thread.sleep(forTimeInterval: 0.3); return 9 }
+        expect(count.value == 2 ? late == 9 : late == nil && count.value == 1)
         alive.invalidate()
     }
 
@@ -1109,6 +1117,30 @@ func watchChecks() {
         let start = browser.sent.count
         expect(session.run("quit") == ["DONE 5 CHROME_UNAVAILABLE"] && session.over && seat.activated.isEmpty)
         expect(browser.names(from: start) == (scene == "gone" ? ["Target.getTargets", "Target.closeTarget"] : ["Target.getTargets"]))
+    }
+    // The connection closes while a window is being closed: no other window, tab or application is touched.
+    for windows in [1, 2] {
+        let (browser, seat, session) = held()
+        expect(session.run("open https://example.com/mine").first == "OPENED h2")
+        expect(session.run("click h1 1").last == "DONE 4 OK")
+        seat.clock = 0.2
+        popup(browser)
+        if windows == 2 { popup(browser, "P2") }
+        seat.front = 45
+        browser.hooks["Target.closeTarget"] = { browser, _ in browser.closed = true }
+        let start = browser.sent.count
+        expect(session.run("quit") == ["DONE 5 CHROME_UNAVAILABLE"] && session.over && seat.activated.isEmpty)
+        expect(browser.names(from: start) == ["Target.getTargets", "Target.closeTarget"] && seat.clock == 0.2)
+    }
+    // The connection closes while quit releases the first of two tabs: the second is not sent anything.
+    do {
+        let (browser, _, session) = held()
+        expect(session.run("open https://example.com/mine").first == "OPENED h2")
+        browser.hooks["Target.closeTarget"] = { browser, _ in browser.closed = true }
+        browser.hooks["Target.detachFromTarget"] = { browser, _ in browser.closed = true }
+        let start = browser.sent.count
+        expect(session.run("quit") == ["DONE 4 CHROME_UNAVAILABLE"] && session.over)
+        expect(browser.names(from: start).filter { $0 != "Target.getTargets" }.count == 1)
     }
     // Any other command reports a failing check as its own outcome and changes nothing.
     do {

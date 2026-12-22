@@ -326,7 +326,7 @@ private func runSession() throws {
         guard let line, say(session.run(line)) else { break }
         idleDeadline = ProcessInfo.processInfo.systemUptime + 600
     }
-    if !session.over { session.shutdown() }
+    if !session.over { try? session.shutdown() }
 }
 
 private final class Finish: @unchecked Sendable { var result: Result<Void, Error> = .success(()) }
