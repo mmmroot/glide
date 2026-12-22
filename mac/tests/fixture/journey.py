@@ -2,7 +2,7 @@
 """Times a fixed journey through `glide-chrome session` on the offline fixture. Evidence only, never a gate.
 
     mac/tests/fixture/serve.sh 47613 &
-    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture]
+    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture] [script]
 
 It talks only to the session's standard input and output and names only the loopback fixture. With `serve` it
 starts a kept session (`glide-chrome serve`) instead and hands it every command with its own `glide-chrome send`,
@@ -22,12 +22,16 @@ It also clicks at points of a picture (`point`): on a canvas, where the page mus
 place, also when scrolled; and on two frames and a new-tab link, which must be refused without a click arriving.
 Then it takes the page's sandboxed frame (`frame`) and clicks, types, presses a key and clicks at points in it; the
 page lists what arrived. The half of the frame that the page covers, and a filled password field in it, must refuse.
+
+With `script` it evaluates expressions in the canvas page and in its sandboxed frame: `read` must answer the page's
+data and must be refused by Chrome for everything that has an effect, with the page unchanged; `script` changes a
+drop-down and waits for a promise. With `popup` as well, the window is opened by a `script` instead of the button.
 """
 import atexit, os, re, stat, statistics, subprocess, sys, time
 
 binary, port, modes = sys.argv[1], int(sys.argv[2]), set(sys.argv[3:])
-if modes - {'popup', 'serve', 'picture'}:
-    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture]')
+if modes - {'popup', 'serve', 'picture', 'script'}:
+    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture] [script]')
 kept = 'serve' in modes
 page = f'http://127.0.0.1:{port}/fixture/'
 
@@ -204,12 +208,73 @@ def frames(tab):
     return f'frame: {len(took)} of {len(took)} inputs arrived (ms {[round(ms) for ms in took]}); refused as they must be: {refused}'
 
 
+def scripts(tab):
+    """Evaluates expressions in the canvas page and its frame; answers a line of evidence."""
+    took = []
+
+    def answers(line, want):
+        lines, ms = run(line)
+        took.append(ms)
+        if lines[:-1] != [want] or not lines[-1].endswith(' SCRIPT_FAILED' if want.startswith('ERROR') else ' OK'):
+            sys.exit(f'{line}: {lines} (wanted {want})')
+
+    look = f'read {tab} [document.getElementById("pick").value, document.getElementById("last").innerText, document.title, ' \
+           'location.pathname, store.count, history.length, document.querySelectorAll("*").length]'
+    before = must(look)[0][0]
+    if not before.startswith('VALUE ["one","last none","Glide fixture: canvas","/canvas/",3,'):
+        sys.exit(f'read: {before}')
+    answers(f'read {tab} store', 'VALUE {"count":3,"names":["a","b"],"password":"protected","price":0.1}')
+    answers(f'read {tab} [...document.querySelectorAll("a")].map(a => a.pathname)', 'VALUE ["/more/"]')
+    answers(f'read {tab} (() => {{ let sum = 0; for (const n of [1, 2]) sum += n; return sum }})()', 'VALUE 3')
+    effects = ['document.getElementById("add").click()', 'document.getElementById("code").focus()', 'document.title = "x"', 'store.count = 9',
+               'document.getElementById("pick").value = "two"', 'document.body.append("x")', 'fetch("/more/")', 'navigator.sendBeacon("/more/")',
+               'new Image().src = "/more/"', 'window.open("/more/")', 'alert(1)', 'setTimeout(() => 0)', 'location.href = "/more/"',
+               'history.pushState(0, "", "/x")', 'postMessage("x", "*")', 'scrollTo(0, 99)', 'eval("1")', 'new Function("return 1")()',
+               'document.forms.x = 1', 'Object.defineProperty(window, "x", {})']
+    for effect in effects:
+        answers(f'read {tab} {effect}', 'ERROR "EvalError: Possible side-effect in debug-evaluate"')
+    if must(look)[0][0] != before:
+        sys.exit('read: the page changed')
+    answers(f'read {tab} missing', 'ERROR "ReferenceError: missing is not defined"')
+    for line in (f'read {tab} document["\\143ookie"]', f'script {tab} document["\\143ookie"]'):
+        lines = run(line)[0]
+        if not lines[0].startswith('ERROR "SyntaxError: Octal') or not lines[-1].endswith(' SCRIPT_FAILED'):
+            sys.exit(f'{line}: {lines}')
+    answers(f'script {tab} (() => {{ const p = document.getElementById("pick"); p.value = "two"; p.dispatchEvent(new Event("change")); return p.value }})()', 'VALUE "two"')
+    listed(must(f'observe {tab}')[0], 'picked two')
+    answers(f'script {tab} (async () => (await fetch("/more/")).status)()', 'VALUE 200')
+    answers(f'script {tab} undefined', 'VALUE undefined')
+    lines, slow = run(f'script {tab} (() => {{ while (true); }})()')
+    if not lines[-1].endswith(' INCOMPLETE') or slow > 6500:
+        sys.exit(f'script without an end: {lines[-1]} after {slow:.0f} ms')
+    answers(f'read {tab} store.count', 'VALUE 3')
+    inner = re.search(r'h\d+', must(f'frame {tab} http://127.0.0.1:{port}/')[0][0]).group(0)
+    answers(f'read {inner} [location.pathname, origin, top === self]', 'VALUE ["/canvas/board.html","null",false]')
+    answers(f'read {inner} top.document.title', next(line for line in run(f'read {inner} top.document.title')[0]))
+    answers(f'script {inner} document.title = "changed"', 'VALUE "changed"')
+    run(f'close {inner}')
+    # A script that leads the page to another site: it ran, and its answer is not shown.
+    lines = run(f'script {tab} (() => {{ location.href = "http://localhost:{port}/more/"; return new Promise(r => setTimeout(r, 400, "x")) }})()')[0]
+    after = run(f'read {tab} 1')[0][-1].split(' ')[-1]
+    if after != 'LEFT_SITE' or not (lines[0] == 'VALUE withheld' or lines[-1].endswith(' INCOMPLETE')):
+        sys.exit(f'script that leaves the site: {lines}, then {after}')
+    return f'script: {len(effects)} of {len(effects)} side effects refused for read and the page unchanged; drop-down changed, promise awaited, endless loop ended after {slow:.0f} ms, a page that left: {lines[0]}; median ms {statistics.median(took):.1f}'
+
+
 first = session.stdout.readline().strip()
 if first != 'READY':
     sys.exit('session: ' + first)
 time.sleep(1)  # whoever answered Chrome's window may be handing focus back
 before = front()
-pictures, pictured, pointed, framed = [], '', '', ''
+pictures, pictured, pointed, framed, scripted = [], '', '', '', ''
+if 'script' in modes:
+    canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
+    for _ in range(40):
+        if any('"picked none"' in text for text in must(f'observe {canvas}')[0]):
+            break
+        time.sleep(0.05)
+    scripted = scripts(canvas) + f'; frontmost application {"unchanged" if front() == before else "CHANGED"}'
+    run(f'close {canvas}')
 if 'picture' in modes:
     canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
     for _ in range(40):
@@ -281,7 +346,14 @@ if 'picture' in modes:
 verdict = ''
 if 'popup' in modes:
     before = front()
-    notes = run(f'click {handle} {control(listing, "Late popup")}')[0]
+    if 'script' in modes:
+        # (This page has a filled password field, so a script needs one without.)
+        run(f'close {handle}')
+        handle = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/more/')[0][0]).group(0)
+        time.sleep(1)
+        notes = run(f'script {handle} (setTimeout(() => window.open("/card/"), 100), 1)')[0]
+    else:
+        notes = run(f'click {handle} {control(listing, "Late popup")}')[0]
     time.sleep(1)
     if notes[-1].endswith(' OK'):
         notes = run(f'observe {handle}')[0]
@@ -308,5 +380,7 @@ if pictured:
     print(pictured)
     print(pointed)
     print(framed)
+if scripted:
+    print(scripted)
 if verdict:
     print(verdict)

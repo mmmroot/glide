@@ -36,6 +36,8 @@ final class Browser: Wire {
     var owner: Any? = 40
     var box: Any? = [100, 50, 400, 50, 400, 250, 100, 250]
     var hitAt: ((Int, Int) -> Int?)?
+    // What an expression evaluates to.
+    var answer: Fields = ["result": ["type": "string", "value": "hi"]]
 
     private func push(_ object: Fields) {
         queue.append(String(data: try! JSONSerialization.data(withJSONObject: object), encoding: .utf8)!)
@@ -84,6 +86,7 @@ final class Browser: Wire {
         case "DOM.getBoxModel": if let box { result["model"] = ["content": box] }
         case "Accessibility.getFullAXTree": result["nodes"] = page.nodes
         case "Page.captureScreenshot": if let shot { result["data"] = shot }
+        case "Runtime.evaluate": result = page.answer
         case "DOM.describeNode":
             guard let node = page.dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
             result["node"] = node
@@ -214,7 +217,7 @@ func sessionChecks() throws {
         "DOM.getFrameOwner", "DOM.getNodeForLocation",
         "DOM.scrollIntoViewIfNeeded", "Emulation.setFocusEmulationEnabled", "Input.dispatchKeyEvent",
         "Input.dispatchMouseEvent", "Input.insertText", "Page.captureScreenshot", "Page.enable", "Page.getLayoutMetrics", "Page.handleJavaScriptDialog",
-        "Page.setInterceptFileChooserDialog", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
+        "Page.setInterceptFileChooserDialog", "Runtime.evaluate", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
         "Target.detachFromTarget", "Target.getTargets"])
 
     // Addresses and origins.
@@ -388,7 +391,8 @@ func sessionChecks() throws {
                     "click h1 one", "type h1 1", "key h1 F5", "picture", "picture h2", "picture h1 x", "picture H1", "picture h1 ",
                     "point", "point h1", "point h1 10", "point h1 10 10 ", "point h1 10 10 10", "point h1 01 10", "point h1 10 01", "point h1 10 -1",
                     "point h1 +1 10", "point h1 1.5 10", "point h1 100000 10", "point h1 10 100000", "point h1 \u{661} 10", "point h1  10",
-                    "point h2 10 10", "point H1 10 10", "key h1 enter", "key h1", "close", "quit now", "bogus",
+                    "point h2 10 10", "point H1 10 10", "read", "read h1", "read h1 ", "read h1   ", "read h2 1", "read H1 1", "script", "script h1",
+                    "script h1 ", "script h2 1", "Script h1 1", "read h1 1\u{7}", "script h1 '\u{2028}'", "key h1 enter", "key h1", "close", "quit now", "bogus",
                     "observe h1 ", " observe h1", "key h1 Tab\u{7}", "type h1 2 a\u{7}b", "type h1 2 a\u{2028}b",
                     "type h1 2 a\u{200B}b", "type h1 3 " + String(repeating: "x", count: 2001)] {
             number += 1
@@ -1032,12 +1036,12 @@ func sessionChecks() throws {
             let (browser, _, _, session) = framed()
             browser.fail = [method]
             for command in ["observe h1", "observe h2", "click h2 1", "point h2 110 60", "type h2 2 x", "key h2 Tab", "click h1 1", "point h1 10 10",
-                            "type h1 2 x", "key h1 Tab", "picture h1", "open https://example.com/n", "close h2", "frame h1 https://play.example/", "close h1"] {
+                            "type h1 2 x", "key h1 Tab", "picture h1", "read h1 1", "script h1 1", "read h2 1", "script h2 1", "open https://example.com/n", "close h2", "frame h1 https://play.example/", "close h1"] {
                 printed += session.run(command)
             }
         }
         expect(!printed.joined().contains("secret") && !printed.joined().contains("private"))
-        expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|PICTURE 800 600 /pictures/[0-9]+\.png|\[[0-9]+\] .*|heading .*|text .*|frame "https://play\.example/")\z"#,
+        expect(printed.allSatisfy { $0.range(of: #"\A(DONE [0-9]+ [A-Z_]+|[A-Z_]+( h[0-9]+)?|PICTURE 800 600 /pictures/[0-9]+\.png|\[[0-9]+\] .*|heading .*|text .*|frame "https://play\.example/"|VALUE ("hi"|withheld))\z"#,
                                              options: .regularExpression) != nil })
     }
 
@@ -1045,6 +1049,7 @@ func sessionChecks() throws {
     pictureChecks()
     pointChecks()
     frameChecks()
+    scriptChecks()
 }
 
 func popup(_ browser: Browser, _ id: String = "P1", opener: String? = "T1") {
@@ -2498,4 +2503,265 @@ func pictureChecks() {
         }
         expect(session.over && seat.dropped == ["/pictures/1.png", "/pictures/2.png"])
     }
+}
+
+// `read` and `script`: one expression in a held page or frame.
+func scriptChecks() {
+    let tree = "Accessibility.getFullAXTree", list = "Target.getTargets", evaluate = "Runtime.evaluate", describe = "DOM.describeNode"
+    func wrapped(_ expression: String, _ site: String = "https://example.com") -> String {
+        "(() => { \"use strict\"; if (location.origin !== \"\(site)\") throw \"glide: another site\"; return (\n\(expression)\n) })()"
+    }
+    func raised(_ exception: Fields) -> Fields { ["result": ["type": "object"], "exceptionDetails": ["text": "Uncaught", "exception": exception]] }
+    let secret = ax("11", "textbox", "Password", backend: 11, value: "hunter2")
+
+    // Exactly what is asked of Chrome, between a proof with a look at the fields before and one after.
+    for (word, acting) in [("read", false), ("script", true)] {
+        let (browser, seat, session) = plain()
+        seat.clock = 100
+        let start = browser.sent.count
+        expect(session.run("\(word) h1 document.title  + ' x'") == ["VALUE \"hi\"", "DONE 3 OK"])
+        let look = [list, tree, describe]
+        expect(browser.names(from: start) == look + (acting ? [list, evaluate, list] : [evaluate]) + look)
+        let sent = browser.sent.first { $0.method == evaluate }!
+        expect(sent.session == "s-T1" && Set(sent.params.keys) == ["expression", "returnByValue", "awaitPromise", "throwOnSideEffect", "timeout"])
+        expect(sent.params["expression"] as? String == wrapped("document.title  + ' x'"))
+        expect(sent.params["returnByValue"] as? Bool == true && sent.params["awaitPromise"] as? Bool == acting)
+        expect(sent.params["throwOnSideEffect"] as? Bool == !acting && sent.params["timeout"] as? Int == 5000)
+        // The evaluation gets 5 s of the command's 15, and the look after it has the rest again.
+        let at = browser.sent.firstIndex { $0.method == evaluate }!
+        expect(browser.deadlines[at] == 105 && browser.deadlines.last == 115)
+        // Only a script is followed by the window check.
+        expect((session.watchEnd != nil) == acting)
+        expect(browser.count("Input.") == 0 && seat.activated.isEmpty)
+    }
+    // Less time left than 5 s: Chrome is told what is left.
+    do {
+        let (browser, seat, session) = plain()
+        browser.hooks[tree] = { _, _ in seat.clock = 12; browser.hooks[tree] = nil }
+        expect(session.run("read h1 1").last == "DONE 3 OK" && browser.last(evaluate)?["timeout"] as? Int == 3000)
+    }
+    // In a frame: its own channel, site and fields; a port that is not the usual one is part of the site.
+    do {
+        let (browser, inner, _, session) = framed()
+        inner.answer = ["result": ["type": "number", "value": 7]]
+        for word in ["read", "script"] {
+            expect(session.run("\(word) h2 1").first == "VALUE 7")
+            expect(browser.sent.last { $0.method == evaluate }.map { $0.session == "s-F1" && $0.params["expression"] as? String == wrapped("1", "https://play.example") } == true)
+            inner.nodes.append(secret)
+            inner.dom[11] = element("INPUT", 11, ["type", "password"])
+            expect(session.run("\(word) h2 1").last?.hasSuffix(" PROTECTED_FIELD") == true)
+            expect(session.run("\(word) h1 1").first == "VALUE \"hi\"")
+            inner.nodes.removeLast()
+        }
+        browser.frames[0]["url"] = "https://other.example/"
+        let start = browser.count(evaluate)
+        expect(session.run("read h2 1").last?.hasSuffix(" LEFT_SITE") == true && session.run("script h2 1").last?.hasSuffix(" LEFT_SITE") == true)
+        expect(browser.count(evaluate) == start)
+        let (fixture, _, local) = world()
+        fixture.pages["T1"] = ("http://127.0.0.1:8000/x/", nil)
+        fixture.nodes = []
+        expect(local.run("hold http://127.0.0.1:8000/x/").last == "DONE 1 OK" && local.run("read h1 1").last == "DONE 2 OK")
+        expect(fixture.last(evaluate)?["expression"] as? String == wrapped("1", "http://127.0.0.1:8000"))
+    }
+
+    // Names of the places where sign-ins are kept, in any case, and escapes that could spell them.
+    do {
+        let (browser, _, session) = plain()
+        let start = browser.sent.count
+        var number = 2
+        for bad in ["document.cookie", "document.COOKIE", "cookieStore.getAll()", "localStorage.length", "window['LocalStorage']", "sessionStorage", "indexedDB.databases()",
+                    "caches.keys()", "fetch('/x', {credentials: 'include'})", #"document["\u0063ookie"]"#, #"document["\x63ookie"]"#] {
+            for word in ["read", "script"] {
+                number += 1
+                expect(session.run("\(word) h1 \(bad)") == ["DONE \(number) PROTECTED_STORE"])
+            }
+        }
+        expect(browser.sent.count == start && !namesStore("document.querySelector('.cache').innerText + /\\d+/.source"))
+    }
+
+    // The page's own check of where it is counts more than the proof before it, and is told apart from other errors.
+    for word in ["read", "script"] {
+        let (browser, _, session) = plain()
+        browser.answer = raised(["type": "string", "value": "glide: another site"])
+        expect(session.run("\(word) h1 1") == ["DONE 3 LEFT_SITE"])
+        // The same words as the text of an error are the page's.
+        browser.answer = raised(["type": "object", "description": "Error: glide: another site\n    at <anonymous>:3:7"])
+        expect(session.run("\(word) h1 1") == ["ERROR \"Error: glide: another site\"", "DONE 4 SCRIPT_FAILED"])
+    }
+
+    // A protected value: before it, nothing runs. After it, nothing of the answer is seen, neither value nor error.
+    let failed = raised(["type": "object", "description": "Error: hunter2"])
+    for (word, acting) in [("read", false), ("script", true)] {
+        for answer in [["result": ["type": "string", "value": "hunter2"]], failed] {
+            let (browser, _, session) = held()
+            browser.answer = answer
+            expect(session.run("\(word) h1 1") == ["DONE 3 PROTECTED_FIELD"] && browser.count(evaluate) == 0)
+            browser.nodes.removeAll { $0["nodeId"] as? String == "11" }
+            browser.hooks[evaluate] = { page, _ in page.nodes.append(secret) }
+            let failure = answer["exceptionDetails"] != nil
+            expect(session.run("\(word) h1 1") == (!acting ? ["DONE 4 PROTECTED_FIELD"] : failure ? ["ERROR \"withheld\"", "DONE 4 SCRIPT_FAILED"]
+                                                            : ["VALUE withheld", "DONE 4 OK"]))
+        }
+        // The page went elsewhere, is gone, or cannot be read afterwards.
+        for (after, outcome) in [({ $0.pages["T1"] = ("https://other.example/", nil) }, "LEFT_SITE"), ({ $0.pages["T1"] = nil }, "TAB_GONE"),
+                                 ({ $0.fail = ["Accessibility.getFullAXTree"] }, "INCOMPLETE")] as [((Browser) -> Void, String)] {
+            let (browser, _, session) = plain()
+            browser.hooks[evaluate] = { page, _ in after(page) }
+            expect(session.run("\(word) h1 1") == (acting ? ["VALUE withheld", "DONE 3 OK"] : ["DONE 3 \(outcome)"]))
+        }
+        // Before it, each of these stops both.
+        let (browser, _, session) = plain()
+        browser.fail = [tree]
+        expect(session.run("\(word) h1 1") == ["DONE 3 INCOMPLETE"] && browser.count(evaluate) == 0)
+        browser.fail = []
+        browser.pages["T1"] = ("https://other.example/", nil)
+        expect(session.run("\(word) h1 1") == ["DONE 4 LEFT_SITE"] && browser.count(evaluate) == 0)
+    }
+    // The proof is the last exchange before a script: a page that left during the look gets none.
+    do {
+        let (browser, _, session) = plain()
+        browser.hooks[tree] = { page, _ in page.pages["T1"] = ("https://other.example/", nil) }
+        expect(session.run("script h1 1") == ["DONE 3 LEFT_SITE"] && browser.count(evaluate) == 0)
+    }
+    // A lost connection is never a withheld answer.
+    for word in ["read", "script"] {
+        for method in [evaluate, tree] {
+            let (browser, _, session) = plain()
+            browser.hooks[evaluate] = { page, _ in if method == evaluate { page.closed = true } else { page.hooks[tree] = { late, _ in late.closed = true } } }
+            browser.answer = failed
+            expect(session.run("\(word) h1 1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over)
+        }
+    }
+    // Chrome refuses or does not answer: the session goes on.
+    for word in ["read", "script"] {
+        let (browser, _, session) = plain()
+        browser.fail = [evaluate]
+        expect(session.run("\(word) h1 1") == ["DONE 3 INCOMPLETE"])
+        browser.fail = []
+        browser.silent = [evaluate]
+        expect(session.run("\(word) h1 1") == ["DONE 4 INCOMPLETE"])
+        browser.silent = []
+        expect(session.run("\(word) h1 1") == ["VALUE \"hi\"", "DONE 5 OK"])
+        for (number, odd) in ([["result": ["type": "symbol"]], ["result": "x"], [:]] as [Fields]).enumerated() {
+            browser.answer = odd
+            expect(session.run("\(word) h1 1") == ["DONE \(number + 6) INCOMPLETE"])
+        }
+    }
+
+    // A window that a script opens: closed, focus handed back, the session over, no answer. The same for one that
+    // comes while the fields are looked at.
+    for late in [false, true] {
+        let (browser, seat, session) = plain()
+        let open: (Browser, Fields) -> Void = { page, _ in popup(page); seat.front = chromeID.pid; page.hooks = [:] }
+        browser.hooks[evaluate] = late ? { page, _ in page.hooks[tree] = open } : open
+        let reply = session.run("script h1 window.open('/x')")
+        if late {
+            expect(reply.last == "DONE 3 OK")
+            session.tick()
+            expect(session.run("observe h1") == ["FOCUS RESTORED", "DONE 4 FOCUS_TAKEN"])
+        } else {
+            expect(reply == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
+        }
+        expect(closedTabs(browser).contains("P1") && seat.activated == [900] && session.over)
+    }
+    do {
+        let (browser, seat, session) = plain()
+        browser.hooks[evaluate] = { page, _ in
+            var seen = 0
+            page.hooks[list] = { page, _ in seen += 1; if seen == 2 { popup(page); seat.front = chromeID.pid } }
+        }
+        expect(session.run("script h1 1") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"] && session.over)
+    }
+    // A prompt that a script shows is dismissed as always.
+    do {
+        let (browser, _, session) = plain()
+        browser.events[evaluate] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "confirm"]]]
+        expect(session.run("script h1 confirm('x')") == ["VALUE \"hi\"", "DIALOG_DISMISSED", "DONE 3 OK"])
+        expect(browser.last("Page.handleJavaScriptDialog")?["accept"] as? Bool == false)
+    }
+
+    // Errors: the first line, quoted, without tokens (removed before the cut).
+    do {
+        let (browser, _, session) = plain()
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        let long = String(repeating: "x", count: 100) + " "
+        for (number, (exception, line)) in ([(["type": "object", "description": "EvalError: Possible side-effect in debug-evaluate\n    at private"], "EvalError: Possible side-effect in debug-evaluate"),
+                                             (["type": "string", "value": "a \"b\"\nDONE 3 OK"], "a \\\"b\\\""), (["type": "number", "value": 3], "exception"), ([:], "exception"), (["description": ""], ""),
+                                             (["description": long + token], long + "protected"), (["description": "Bearer abcdefghij0123456789"], "Bearer protected")] as [(Fields, String)]).enumerated() {
+            browser.answer = raised(exception)
+            expect(session.run("read h1 1") == ["ERROR \"\(line)\"", "DONE \(number + 3) SCRIPT_FAILED"])
+        }
+        browser.answer = ["exceptionDetails": ["text": "Uncaught"]]
+        expect(session.run("script h1 1") == ["ERROR \"exception\"", "DONE 10 SCRIPT_FAILED"])
+    }
+
+    // Values, as they come over the wire.
+    func value(_ text: String) -> [String]? { shown(try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! Fields) }
+    func same(_ text: String, _ printed: String? = nil) { expect(value("{\"type\":\"x\",\"value\":\(text)}") == ["VALUE \(printed ?? text)"]) }
+    for text in ["1", "0", "-3", "0.1", "1.5", "true", "false", "null", "\"\"", "\"a/b é 😀\"", "[]", "{}", "[1,[true,null,\"x\"],{\"a\":0.25}]", "9007199254740991",
+                 "0.30000000000000004", "[-1234.56,99.9]", "1.7976931348623157e+308"] { same(text) }
+    same("5e-324", "4.9406564584124654e-324")
+    same("{\"b\":1,\"a\":{\"d\":2,\"c\":3}}", "{\"a\":{\"c\":3,\"d\":2},\"b\":1}")
+    for odd in ["NaN", "-0", "Infinity", "-Infinity", "10n", "-10n"] { expect(value("{\"type\":\"x\",\"unserializableValue\":\"\(odd)\"}") == ["VALUE \(odd)"]) }
+    for odd in ["", "x", "10", "n", "NaN NaN", "10n\\nDONE 1 OK", "+1n"] { expect(value("{\"type\":\"x\",\"unserializableValue\":\"\(odd)\"}") == nil) }
+    expect(shown(["type": "bigint", "unserializableValue": String(repeating: "7", count: 30_000) + "n"]) == ["VALUE " + String(repeating: "7", count: 20_000), "TRUNCATED"])
+    expect(value("{\"type\":\"undefined\"}") == ["VALUE undefined"] && value("{\"type\":\"function\"}") == nil && value("{}") == nil)
+    // One line, whatever the text holds, and nothing that cannot be seen.
+    same("\"a\\nDONE 3 OK\\r\\t\\u2028\\u2029\"", "\"a\\nDONE 3 OK\\r\\t\\u2028\\u2029\"")
+    same("\"\\u200b\\u0085\\u007f\\u202e\\udb40\\udc01\"")
+    expect(value("{\"value\":{\"\\u202ea\":1}}") == ["VALUE {\"\\u202ea\":1}"])
+    // The cut, counted on what is printed, and the limit.
+    func long(_ count: Int, _ mark: String = "x") -> [String]? { shown(["value": String(repeating: mark, count: count)]) }
+    expect(long(19_998)?.count == 1 && long(19_998)?[0].count == 20_006)
+    expect(long(19_999) == ["VALUE \"" + String(repeating: "x", count: 19_999), "TRUNCATED"])
+    expect(long(4000, "\u{200B}")?.last == "TRUNCATED" && long(4000, "\u{200B}")?[0].count == 20_006 && long(3000, "\u{200B}")?.count == 1)
+    expect(long((4 << 20) - 1) == nil && long((4 << 20) - 2)?.last == "TRUNCATED")
+
+    // What its own name, or its shape, says is a secret.
+    let mark = "\"protected\""
+    for key in ["password", "userPassword", "passwd", "PASS-PHRASE", "client_secret", "Mnemonic", "seed phrase", "seed.phrase"] {
+        same("{\"\(key)\":\"x\"}", "{\"\(key)\":\(mark)}")
+        same("{\"\(key)\":1234}", "{\"\(key)\":\(mark)}")
+        same("{\"\(key)\":[\"one\",{\"word\":\"two\"}]}", "{\"\(key)\":[\(mark),{\"word\":\(mark)}]}")
+        same("{\"\(key)\":true}")
+        same("{\"\(key)\":\"\"}")
+        same("{\"\(key)\":null}")
+    }
+    for key in ["accessToken", "token", "Cookie", "sessionId", "session_key", "Authorization", "api-key", "apiKey", "private_key", "csrf", "X-XSRF", "jwt", "bearer"] {
+        same("{\"\(key)\":\"0123456789abcdef\"}", "{\"\(key)\":\(mark)}")
+        same("{\"\(key)\":\"0123456789abcde\"}")
+        same("{\"\(key)\":{\"name\":\"0123456789abcdef\"}}")
+        same("{\"\(key)\":1234567890123456}")
+    }
+    same("{\"key\":\"0123456789abcdef\",\"note\":\"0123456789abcdef\",\"session\":\"0123456789abcdef\"}")
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    same("\"\(jwt)\"", mark)
+    same("[\"a \(jwt) b\",\"x_\(jwt)\",\"\(jwt).abc.def\"]", "[\"a protected b\",\(mark),\(mark)]")
+    same("{\"\(jwt)\":1}", "{\(mark):1}")
+    same("\"eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0In0.\"", mark)
+    same("\"play.some-long-name.another-long-name.example eyJ eyJhbGciOiJIUzI1NiJ9\"")
+    same("[\"eyJhbGciOiJIUzI1NiJ9.short.dozjgNryP4J3\",\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0\",\"abcdefghijkl.abcdefghijkl.abcdefghijkl\"]")
+    same("\"authorization: Bearer abcdefghij012345\"", "\"authorization: Bearer protected\"")
+    same("\"BEARER:abcdefghij012345==, more\"", "\"BEARER:protected, more\"")
+    same("\"bearer of good news, bearer abcdefghij01234\"")
+    // Text that is itself JSON, up to four deep; deeper than that it is not shown. Untouched text stays as it was.
+    func nested(_ depth: Int, _ inner: String) -> String {
+        (0..<depth).reduce(inner) { text, _ in String(decoding: try! JSONSerialization.data(withJSONObject: ["a": text], options: .withoutEscapingSlashes), as: UTF8.self) }
+    }
+    for depth in 1...6 {
+        let shownText = shown(["value": nested(depth, "{\"password\":\"hunter2\"}")])!.joined()
+        expect(!shownText.contains("hunter2") && shownText.contains("protected"))
+        expect(shown(["value": nested(depth, "{\"note\":\"hunter2\"}")])!.joined().contains("hunter2") == (depth < 4))
+    }
+    same("\"{ \\\"b\\\": 1,  \\\"a\\\": 2 }\"")
+    same("\" [{\\\"token\\\":\\\"0123456789abcdef\\\"}]\"", "\"[{\\\"token\\\":\\\"protected\\\"}]\"")
+    same("\"{not json: password}\"")
+    // Long text without a break takes no long time, and a token after it is still found.
+    let began = ProcessInfo.processInfo.systemUptime
+    let run = String(repeating: "eyJx", count: 500_000)
+    same("\"\(run) \(jwt)\"".replacingOccurrences(of: run, with: "eyJx.\(jwt)?t=\(jwt)&"), "\"eyJx.protected?t=protected& protected\"")
+    same("\"bearer, abcdefghij0123456789 bearer é abcdefghij0123456789\"")
+    expect(withoutTokens(run + " " + jwt).hasSuffix("x protected") && withoutTokens(String(repeating: "bearer ", count: 200_000)).hasPrefix("bearer bearer"))
+    expect(withoutTokens(String(repeating: "a.", count: 500_000)).count == 1_000_000)
+    expect(ProcessInfo.processInfo.systemUptime - began < 20)
 }
