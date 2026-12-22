@@ -250,7 +250,8 @@ def scripts(tab):
     answers(f'read {tab} store.count', 'VALUE 3')
     inner = re.search(r'h\d+', must(f'frame {tab} http://127.0.0.1:{port}/')[0][0]).group(0)
     answers(f'read {inner} [location.pathname, origin, top === self]', 'VALUE ["/canvas/board.html","null",false]')
-    lines = run(f'read {inner} top.document.title')[0]
+    # (`read` is refused for trying; only `script` shows that the browser keeps the two apart.)
+    lines = run(f'script {inner} top.document.title')[0]
     if not lines or not lines[0].startswith('ERROR "SecurityError:') or not lines[-1].endswith(' SCRIPT_FAILED'):
         sys.exit(f'the frame reads the page around it: {lines}')
     answers(f'script {inner} document.title = "changed"', 'VALUE "changed"')
