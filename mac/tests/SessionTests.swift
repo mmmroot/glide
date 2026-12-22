@@ -541,6 +541,15 @@ func sessionChecks() throws {
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2521)
         expect(browser.sent.suffix(4).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && near($0.params["y"], 20.6) })
     }
+    // Nor is an element clicked outside a page area of a broken size.
+    for (quad, size) in [([780.0, 10, 820, 10, 820, 30, 780, 30], (800.5, 600.0)), ([10.0, 580, 50, 580, 50, 620, 10, 620], (800.0, 600.5))] {
+        let (browser, _, session) = held()
+        (browser.quads, browser.size) = ([quad], size)
+        (browser.across, browser.scroll) = (0.2, 0.2)
+        expect(session.run("click h1 1") == ["DONE 3 OBSCURED"] && browser.count("Input.") == 0)
+        (browser.across, browser.scroll) = (0, 0)
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
+    }
     // Anything drawn over the element, or a shape that is not a real box, stops the click.
     for obstacle in ["other", "error", "flat", "negative", "far", "none", "short", "huge", "below", "beside", "pinched", "shifted", "unmeasured",
                      "frame", "inframe"] {
@@ -1623,6 +1632,16 @@ func pointChecks() {
         expect(session.run("picture h1").last == "DONE 3 OK")
         let reply = session.run("point h1 \(given.0) \(given.1)")
         expect(spot.isEmpty ? reply == ["DONE 4 OBSCURED"] && mouse(browser).isEmpty : at(mouse(browser).last) == spot)
+    }
+    // On a page of a broken size, scrolled by a fraction of a pixel, the last pixels would be clicked outside of it.
+    for (size, across, down, given, fits) in [((800.6, 600.0), 0.2, 0.0, "799 10", false), ((800.6, 600.0), 0.5, 0.0, "799 10", true),
+                                              ((800.0, 600.6), 0.0, 0.2, "10 599", true), ((800.0, 599.4), 0.0, 0.2, "10 599", false),
+                                              ((800.0, 599.4), 0.0, 0.7, "10 599", true)] {
+        let (browser, _, session) = plain()
+        (browser.size, browser.across, browser.scroll) = (size, across, down)
+        expect(session.run("picture h1").last == "DONE 3 OK")
+        expect(session.run("point h1 \(given)") == (fits ? ["CLICKED", "DONE 4 OK"] : ["DONE 4 OBSCURED"]))
+        expect(browser.count("Input.") == (fits ? 3 : 0))
     }
     // Sizes that do not belong together are not guessed at, and neither is a zoomed page.
     for (shot, size, zoom) in [((800, 600), (800.0, 599.0), 1.0 as Any?), ((800, 600), (785, 600), 1), ((800, 600), (1601, 1201), 1),

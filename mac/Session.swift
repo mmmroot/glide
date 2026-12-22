@@ -783,10 +783,13 @@ final class Session {
 
     // One spot for the hit test and for the click. Chrome hit-tests at whole pixels of the page (measured on Chrome
     // 159: a window-relative point misses once the page is scrolled) and clicks at a place in the window. On a page
-    // scrolled by a fraction of a pixel the click goes exactly where the hit test looked, inside the pixel asked for.
-    private func spot(_ x: Double, _ y: Double, _ sight: Sight) -> (Fields, Double, Double) {
+    // scrolled by a fraction of a pixel the click goes exactly where the hit test looked: less than one page pixel
+    // right of and below the place asked for, and never outside the window's page area.
+    private func spot(_ x: Double, _ y: Double, _ sight: Sight) throws -> (Fields, Double, Double) {
         let across = (x + sight.left).rounded(.up), downward = (y + sight.down).rounded(.up)
-        return (["x": Int(across), "y": Int(downward)], across - sight.left, downward - sight.down)
+        let place = (across - sight.left, downward - sight.down)
+        guard place.0 < sight.width, place.1 < sight.height else { throw Outcome.obscured }
+        return (["x": Int(across), "y": Int(downward)], place.0, place.1)
     }
 
     private func topmost(_ node: Fields) -> Bool { node["parentId"] == nil || node["parentId"] is NSNull }
@@ -879,9 +882,9 @@ final class Session {
         let centre = ((xs.reduce(0, +) / 4).rounded(), (ys.reduce(0, +) / 4).rounded())
         // The point must be a real spot inside the window's page area.
         guard xs.max()! - xs.min()! >= 1, ys.max()! - ys.min()! >= 1, centre.0 >= 0, centre.1 >= 0,
-              centre.0 < min(sight.width, 100_000), centre.1 < min(sight.height, 100_000) else { throw Outcome.obscured }
+              centre.0 < 100_000, centre.1 < 100_000 else { throw Outcome.obscured }
         // It must also belong to the chosen element, not to something drawn over it.
-        let (spot, x, y) = spot(centre.0, centre.1, sight)
+        let (spot, x, y) = try spot(centre.0, centre.1, sight)
         let within = try describe(element.backend, handle, deep: true)
         guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
               within.inside.contains(top) else { throw Outcome.obscured }
@@ -909,9 +912,7 @@ final class Session {
         let scale = Double(view.width) / sight.width
         guard (0.5...4).contains(scale), abs(Double(view.height) - sight.height * scale) < 1 else { throw Outcome.obscured }
         let left = ((Double(x) + 0.5) / scale).rounded(.down), top = ((Double(y) + 0.5) / scale).rounded(.down)
-        // The display may round the last row up. Across that cannot be: the scale comes from the widths.
-        guard top < sight.height else { throw Outcome.obscured }
-        let (spot, across, downward) = spot(left, top, sight)
+        let (spot, across, downward) = try spot(left, top, sight)
         guard let hit = try? link.call(.hit, spot, on: handle.channel, until: deadline),
               let backend = hit["backendNodeId"] as? Int else { throw Outcome.obscured }
         // A click reaches into frames, and what is in one is another document, perhaps another site's.
