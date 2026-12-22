@@ -1,0 +1,527 @@
+import Foundation
+
+// The only protocol methods the session route can name.
+enum Method: String, CaseIterable {
+    case targets = "Target.getTargets"
+    case attach = "Target.attachToTarget"
+    case detach = "Target.detachFromTarget"
+    case create = "Target.createTarget"
+    case shut = "Target.closeTarget"
+    case tree = "Accessibility.getFullAXTree"
+    case describe = "DOM.describeNode"
+    case scroll = "DOM.scrollIntoViewIfNeeded"
+    case quads = "DOM.getContentQuads"
+    case hit = "DOM.getNodeForLocation"
+    case focus = "DOM.focus"
+    case mouse = "Input.dispatchMouseEvent"
+    case key = "Input.dispatchKeyEvent"
+    case insert = "Input.insertText"
+    case emulateFocus = "Emulation.setFocusEmulationEnabled"
+    case pageEvents = "Page.enable"
+    case interceptFiles = "Page.setInterceptFileChooserDialog"
+    case dialog = "Page.handleJavaScriptDialog"
+}
+
+typealias Fields = [String: Any]
+
+struct Origin: Equatable {
+    let scheme: String
+    let host: String
+    let port: Int
+
+    init?(_ raw: String) {
+        guard let parts = URLComponents(string: raw), let scheme = parts.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil else { return nil }
+        self.scheme = scheme
+        self.host = host
+        port = parts.port ?? (scheme == "https" ? 443 : 80)
+    }
+}
+
+// A session address is a public HTTPS page, or the one loopback form used for offline fixtures.
+func sessionAddress(_ raw: String, debugPort: Int) throws -> Origin {
+    if raw.range(of: #"\Ahttp://127\.0\.0\.1:[1-9][0-9]{3,4}/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]*\z"#,
+                 options: .regularExpression) != nil, raw.utf8.count <= 1024,
+       let origin = Origin(raw), (1024...65535).contains(origin.port), origin.port != debugPort {
+        return origin
+    }
+    guard let origin = Origin(try publicAddress(raw).absoluteString) else { throw Outcome.arguments }
+    return origin
+}
+
+// Chrome's own record of its debugging endpoint: a port line and a browser path line.
+func debugEndpoint(_ text: String) throws -> (port: Int, path: String) {
+    let body = text.hasSuffix("\n") ? String(text.dropLast()) : text
+    let lines = body.components(separatedBy: "\n")
+    guard lines.count == 2, lines[0].range(of: #"\A[1-9][0-9]{3,4}\z"#, options: .regularExpression) != nil,
+          let port = Int(lines[0]), (1024...65535).contains(port),
+          lines[1].range(of: #"\A/devtools/browser/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z"#,
+                         options: .regularExpression) != nil else { throw Outcome.debugging }
+    return (port, lines[1])
+}
+
+// Reads through one descriptor that is checked after opening, so a link or pipe cannot be swapped in.
+func ownedSmallFile(_ path: String) throws -> String {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw Outcome.debugging }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+          info.st_mode & 0o022 == 0, (1...256).contains(info.st_size) else { throw Outcome.debugging }
+    var bytes = [UInt8](repeating: 0, count: 257)
+    let count = read(fd, &bytes, bytes.count)
+    guard count == Int(info.st_size), let text = String(bytes: bytes.prefix(count), encoding: .utf8)
+    else { throw Outcome.debugging }
+    return text
+}
+
+protocol Wire: AnyObject {
+    func send(_ text: String, until deadline: TimeInterval) throws
+    func receive(until deadline: TimeInterval) throws -> String
+}
+
+// One request at a time over the wire; events that arrive meanwhile are handled here and nowhere else.
+final class Link {
+    private let wire: Wire
+    private var last = 0
+    var managed = Set<String>()
+    var notes = [String]()
+    var leaving = false
+
+    init(_ wire: Wire) { self.wire = wire }
+
+    private func post(_ method: Method, _ params: Fields, _ session: String?, _ deadline: TimeInterval) throws -> Int {
+        last += 1
+        var frame: Fields = ["id": last, "method": method.rawValue, "params": params]
+        if let session { frame["sessionId"] = session }
+        guard let data = try? JSONSerialization.data(withJSONObject: frame),
+              let text = String(data: data, encoding: .utf8) else { throw Outcome.incomplete }
+        try wire.send(text, until: deadline)
+        return last
+    }
+
+    func call(_ method: Method, _ params: Fields = [:], on session: String? = nil,
+              until deadline: TimeInterval) throws -> Fields {
+        let id = try post(method, params, session, deadline)
+        while true {
+            let text = try wire.receive(until: deadline)
+            guard let reply = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? Fields
+            else { throw Outcome.incomplete }
+            if reply["id"] as? Int == id {
+                guard reply["error"] == nil, let result = reply["result"] as? Fields else { throw Outcome.incomplete }
+                return result
+            }
+            guard let event = reply["method"] as? String, let from = reply["sessionId"] as? String,
+                  managed.contains(from) else { continue }
+            if event == "Page.javascriptDialogOpening" {
+                let kind = (reply["params"] as? Fields)?["type"] as? String
+                _ = try post(.dialog, ["accept": leaving && kind == "beforeunload"], from, deadline)
+                if !leaving { notes.append("DIALOG_DISMISSED") }
+            } else if event == "Page.fileChooserOpened" {
+                notes.append("FILE_PICKER_BLOCKED")
+            }
+        }
+    }
+}
+
+struct Desk {
+    var identity: () throws -> ProcessIdentity
+    var front: () -> pid_t?
+    var activate: (pid_t) -> Bool
+    var now: () -> TimeInterval
+    var pause: (TimeInterval) -> Void
+}
+
+struct Element: Equatable {
+    let backend: Int
+    let role: String
+    let name: String
+}
+
+private let interactive: Set<String> = ["button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
+                                        "switch", "tab", "menuitem", "option", "slider", "spinbutton"]
+private let editable: Set<String> = ["textbox", "searchbox", "combobox", "spinbutton"]
+
+private func text(_ node: Fields, _ key: String) -> String {
+    guard let value = (node[key] as? Fields)?["value"] else { return "" }
+    return value as? String ?? (value as? NSNumber)?.stringValue ?? ""
+}
+
+private func flag(_ node: Fields, _ name: String) -> Bool {
+    (node["properties"] as? [Fields] ?? []).contains {
+        $0["name"] as? String == name && (($0["value"] as? Fields)?["value"] as? Bool) == true
+    }
+}
+
+// Page-supplied text is data: one line, bounded, with nothing that could break the reply framing.
+func quoted(_ raw: String) -> String {
+    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.map {
+        [.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) ? " " : $0
+    }))
+    return "\"" + String(clean.prefix(120)).replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+}
+
+func protected(_ attributes: [String: String]) -> Bool {
+    let kind = attributes["type"]?.lowercased() ?? ""
+    let hints = (attributes["autocomplete"]?.lowercased() ?? "").split(separator: " ")
+    return kind == "password" || hints.contains { $0.contains("password") || $0 == "one-time-code" || $0.hasPrefix("cc-") }
+}
+
+func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> (lines: [String], elements: [Element]) {
+    var byID = [String: Fields]()
+    for node in nodes { if let id = node["nodeId"] as? String, byID[id] == nil { byID[id] = node } }
+    guard let root = nodes.first(where: { $0["parentId"] == nil })?["nodeId"] as? String else { return ([], []) }
+    var lines = [String](), elements = [Element](), seen = Set<String>(), asked = 0
+    var stack = [(root, false)]
+    while let (id, inside) = stack.popLast() {
+        guard seen.insert(id).inserted, seen.count <= 20_000, let node = byID[id] else { continue }
+        var within = inside
+        if node["ignored"] as? Bool != true {
+            let role = text(node, "role"), name = text(node, "name")
+            var line: String?
+            if interactive.contains(role), let backend = node["backendDOMNodeId"] as? Int {
+                elements.append(Element(backend: backend, role: role, name: name))
+                var entry = "[\(elements.count)] \(role) \(quoted(name))"
+                let value = text(node, "value")
+                if editable.contains(role) || role == "slider", !value.isEmpty, asked < 40 {
+                    asked += 1
+                    entry += try secret(backend) ? " protected" : " value=\(quoted(value))"
+                }
+                if flag(node, "disabled") { entry += " disabled" }
+                line = entry
+                within = true
+            } else if role == "heading" {
+                line = "heading \(quoted(name))"
+                within = true
+            } else if role == "StaticText", !inside, name.contains(where: { !$0.isWhitespace }) {
+                line = "text \(quoted(name))"
+            }
+            if let line {
+                guard lines.count < 400 else { return (lines + ["TRUNCATED"], elements) }
+                lines.append(line)
+            }
+        }
+        for child in (node["childIds"] as? [String] ?? []).reversed() { stack.append((child, within)) }
+    }
+    return (lines, elements)
+}
+
+private let keys: [String: Fields] = {
+    func plain(_ key: String, _ code: Int) -> Fields { ["key": key, "code": key, "windowsVirtualKeyCode": code] }
+    var table = ["Tab": plain("Tab", 9), "Escape": plain("Escape", 27), "Backspace": plain("Backspace", 8),
+                 "ArrowLeft": plain("ArrowLeft", 37), "ArrowUp": plain("ArrowUp", 38),
+                 "ArrowRight": plain("ArrowRight", 39), "ArrowDown": plain("ArrowDown", 40),
+                 "PageUp": plain("PageUp", 33), "PageDown": plain("PageDown", 34),
+                 "End": plain("End", 35), "Home": plain("Home", 36)]
+    table["Enter"] = ["key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"]
+    table["Space"] = ["key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "text": " "]
+    return table
+}()
+
+final class Session {
+    private struct Handle {
+        let target: String
+        let channel: String
+        let origin: Origin
+        let owned: Bool
+        var elements = [Element]()
+    }
+
+    private struct Tab {
+        let id: String
+        let url: String
+        let opener: String?
+    }
+
+    private let link: Link
+    private let desk: Desk
+    private let chrome: ProcessIdentity
+    private let debugPort: Int
+    private var handles = [Int: Handle]()
+    private var issued = 0
+    private var commands = 0
+    private var deadline: TimeInterval = 0
+    private(set) var over = false
+
+    init(link: Link, desk: Desk, chrome: ProcessIdentity, debugPort: Int) {
+        self.link = link
+        self.desk = desk
+        self.chrome = chrome
+        self.debugPort = debugPort
+    }
+
+    // The first exchange is the one that waits for the owner's Allow.
+    func ready(within seconds: TimeInterval) throws {
+        do { _ = try link.call(.targets, until: desk.now() + seconds) } catch { throw Outcome.debugging }
+    }
+
+    func run(_ line: String) -> [String] {
+        commands += 1
+        deadline = desk.now() + 15
+        link.notes = []
+        var reply: [String]
+        var outcome = "OK"
+        do {
+            guard !over else { throw Outcome.identity }
+            guard (try? desk.identity()) == chrome else { throw Outcome.identity }
+            reply = try step(line)
+        } catch {
+            reply = []
+            let reason = (error as? Outcome) ?? .incomplete
+            // A closed connection or another Chrome cannot be recovered from inside this session.
+            if reason == .identity { over = true }
+            outcome = reason.rawValue
+        }
+        return reply + link.notes + ["DONE \(commands) \(outcome)"]
+    }
+
+    func shutdown() {
+        deadline = desk.now() + 5
+        link.leaving = true
+        for handle in handles.values {
+            _ = handle.owned ? try? link.call(.shut, ["targetId": handle.target], until: deadline)
+                             : try? link.call(.detach, ["sessionId": handle.channel], until: deadline)
+        }
+        handles = [:]
+        over = true
+    }
+
+    private func step(_ line: String) throws -> [String] {
+        guard line.utf8.count <= 4096, line.unicodeScalars.allSatisfy({
+            ![.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+        }) else { throw Outcome.arguments }
+        let fields = line.components(separatedBy: " ")
+        switch (fields[0], fields.count) {
+        case ("quit", 1):
+            shutdown()
+            return []
+        case ("hold", 2):
+            let origin = try sessionAddress(fields[1], debugPort: debugPort)
+            guard handles.count < 8 else { throw Outcome.arguments }
+            let found = try tabs().filter { $0.url.utf8.elementsEqual(fields[1].utf8) }
+            guard let tab = found.first else { throw Outcome.notFound }
+            guard found.count == 1 else { throw Outcome.ambiguous }
+            guard !handles.values.contains(where: { $0.target == tab.id }) else { throw Outcome.arguments }
+            return ["HELD h\(try adopt(tab.id, origin, owned: false))"]
+        case ("open", 2):
+            let origin = try sessionAddress(fields[1], debugPort: debugPort)
+            guard handles.count < 8 else { throw Outcome.arguments }
+            return ["OPENED h\(try create(fields[1], origin))"]
+        case ("observe", 2):
+            let (id, handle) = try held(fields[1])
+            _ = try prove(handle)
+            let (lines, elements) = try outline(try tree(handle)) { protected(try self.describe($0, handle).attributes) }
+            handles[id]?.elements = elements
+            return lines
+        case ("click", 3): return try click(fields[1], fields[2])
+        case ("type", 4...): return try type(fields[1], fields[2], fields.dropFirst(3).joined(separator: " "))
+        case ("key", 3):
+            let (_, handle) = try held(fields[1])
+            guard let key = keys[fields[2]] else { throw Outcome.arguments }
+            _ = try prove(handle)
+            try guarded(handle) { try self.press(key, handle) }
+            return ["PRESSED"]
+        case ("close", 2):
+            let (id, handle) = try held(fields[1])
+            link.leaving = handle.owned
+            defer { link.leaving = false }
+            if handle.owned { _ = try link.call(.shut, ["targetId": handle.target], until: deadline) }
+            else { _ = try link.call(.detach, ["sessionId": handle.channel], until: deadline) }
+            link.managed.remove(handle.channel)
+            handles[id] = nil
+            return [handle.owned ? "CLOSED" : "RELEASED"]
+        default: throw Outcome.arguments
+        }
+    }
+
+    private func held(_ token: String) throws -> (Int, Handle) {
+        guard token.range(of: #"\Ah[1-9][0-9]{0,2}\z"#, options: .regularExpression) != nil,
+              let id = Int(token.dropFirst()), let handle = handles[id] else { throw Outcome.arguments }
+        return (id, handle)
+    }
+
+    private func tabs() throws -> [Tab] {
+        guard let list = try link.call(.targets, until: deadline)["targetInfos"] as? [Fields] else { throw Outcome.incomplete }
+        return list.compactMap {
+            guard $0["type"] as? String == "page", let id = $0["targetId"] as? String,
+                  let url = $0["url"] as? String else { return nil }
+            return Tab(id: id, url: url, opener: $0["openerId"] as? String)
+        }
+    }
+
+    // No step reaches a tab that is gone or that now shows another origin than the one the operator named.
+    private func prove(_ handle: Handle) throws -> [Tab] {
+        let all = try tabs()
+        guard let tab = all.first(where: { $0.id == handle.target }) else { throw Outcome.gone }
+        guard Origin(tab.url) == handle.origin else { throw Outcome.leftSite }
+        return all
+    }
+
+    private func adopt(_ target: String, _ origin: Origin, owned: Bool) throws -> Int {
+        var channel: String?
+        do {
+            channel = try link.call(.attach, ["targetId": target, "flatten": true], until: deadline)["sessionId"] as? String
+            guard let channel else { throw Outcome.incomplete }
+            link.managed.insert(channel)
+            _ = try link.call(.emulateFocus, ["enabled": true], on: channel, until: deadline)
+            _ = try link.call(.pageEvents, on: channel, until: deadline)
+            _ = try link.call(.interceptFiles, ["enabled": true], on: channel, until: deadline)
+            issued += 1
+            handles[issued] = Handle(target: target, channel: channel, origin: origin, owned: owned)
+            return issued
+        } catch {
+            if let channel {
+                link.managed.remove(channel)
+                _ = try? link.call(.detach, ["sessionId": channel], until: deadline)
+            }
+            if owned { _ = try? link.call(.shut, ["targetId": target], until: deadline) }
+            throw error
+        }
+    }
+
+    private func create(_ url: String, _ origin: Origin) throws -> Int {
+        guard let target = try link.call(.create, ["url": url, "background": true], until: deadline)["targetId"] as? String
+        else { throw Outcome.incomplete }
+        return try adopt(target, origin, owned: true)
+    }
+
+    private func tree(_ handle: Handle) throws -> [Fields] {
+        guard let nodes = try link.call(.tree, on: handle.channel, until: deadline)["nodes"] as? [Fields]
+        else { throw Outcome.incomplete }
+        return nodes
+    }
+
+    private func describe(_ backend: Int, _ handle: Handle, deep: Bool = false) throws -> (name: String, attributes: [String: String], inside: Set<Int>) {
+        var params: Fields = ["backendNodeId": backend]
+        if deep { params["depth"] = -1; params["pierce"] = true }
+        guard let node = (try? link.call(.describe, params, on: handle.channel, until: deadline))?["node"] as? Fields
+        else { throw Outcome.stale }
+        let flat = node["attributes"] as? [String] ?? []
+        var attributes = [String: String]()
+        for index in stride(from: 0, to: flat.count - 1, by: 2) { attributes[flat[index].lowercased()] = flat[index + 1] }
+        var inside = Set<Int>(), queue = [node]
+        while let next = queue.popLast() {
+            if let id = next["backendNodeId"] as? Int { inside.insert(id) }
+            guard inside.count <= 5000 else { throw Outcome.incomplete }
+            for key in ["children", "shadowRoots", "pseudoElements"] { queue += next[key] as? [Fields] ?? [] }
+            if let document = next["contentDocument"] as? Fields { queue.append(document) }
+        }
+        return ((node["nodeName"] as? String ?? "").uppercased(), attributes, inside)
+    }
+
+    // The numbered element must still be the same thing the operator saw.
+    private func locate(_ handle: Handle, _ index: String) throws -> (Element, Fields, [Fields]) {
+        guard index.range(of: #"\A[1-9][0-9]{0,3}\z"#, options: .regularExpression) != nil, let number = Int(index)
+        else { throw Outcome.arguments }
+        guard number <= handle.elements.count else { throw Outcome.stale }
+        let element = handle.elements[number - 1], nodes = try tree(handle)
+        guard let node = nodes.first(where: { $0["backendDOMNodeId"] as? Int == element.backend && $0["ignored"] as? Bool != true }),
+              text(node, "role") == element.role, text(node, "name") == element.name else { throw Outcome.stale }
+        return (element, node, nodes)
+    }
+
+    private func click(_ token: String, _ index: String) throws -> [String] {
+        let (_, handle) = try held(token)
+        _ = try prove(handle)
+        let (element, node, nodes) = try locate(handle, index)
+        // A new tab or window always brings Chrome to the front, so such a click is never sent.
+        var ancestor: Fields? = node
+        for depth in 0..<40 {
+            guard let current = ancestor else { break }
+            if let backend = current["backendDOMNodeId"] as? Int {
+                let (name, attributes, _) = try describe(backend, handle)
+                let targets = (["A", "AREA", "FORM"].contains(name) ? [attributes["target"]] : [])
+                    + (depth == 0 ? [attributes["formtarget"]] : [])
+                if targets.contains(where: { !["", "_self", "_parent", "_top"].contains(($0 ?? "").lowercased()) }) {
+                    let address = (current["properties"] as? [Fields] ?? []).first { $0["name"] as? String == "url" }
+                        .flatMap { ($0["value"] as? Fields)?["value"] as? String }
+                    guard name != "FORM", let address, address.utf8.count <= 2048, Origin(address) == handle.origin,
+                          address.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }),
+                          handles.count < 8 else { throw Outcome.opensTab }
+                    return ["OPENED h\(try create(address, handle.origin))"]
+                }
+            }
+            let parent = current["parentId"] as? String
+            ancestor = parent.flatMap { id in nodes.first { $0["nodeId"] as? String == id } }
+        }
+        _ = try link.call(.scroll, ["backendNodeId": element.backend], on: handle.channel, until: deadline)
+        guard let quad = (try link.call(.quads, ["backendNodeId": element.backend], on: handle.channel, until: deadline)["quads"]
+                          as? [[Double]])?.first, quad.count == 8, quad.allSatisfy({ $0.isFinite && $0 >= 0 && $0 < 100_000 })
+        else { throw Outcome.obscured }
+        let xs = stride(from: 0, to: 8, by: 2).map { quad[$0] }, ys = stride(from: 1, to: 8, by: 2).map { quad[$0] }
+        guard xs.max()! - xs.min()! >= 1, ys.max()! - ys.min()! >= 1 else { throw Outcome.obscured }
+        let x = Int((xs.reduce(0, +) / 4).rounded()), y = Int((ys.reduce(0, +) / 4).rounded())
+        // The point must belong to the chosen element, not to something drawn over it.
+        guard let top = (try? link.call(.hit, ["x": x, "y": y], on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
+              try describe(element.backend, handle, deep: true).inside.contains(top) else { throw Outcome.obscured }
+        try guarded(handle) {
+            for (kind, button, count) in [("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 1)] {
+                _ = try self.link.call(.mouse, ["type": kind, "x": x, "y": y, "button": button, "clickCount": count],
+                                       on: handle.channel, until: self.deadline)
+            }
+        }
+        return ["CLICKED"]
+    }
+
+    private func type(_ token: String, _ index: String, _ value: String) throws -> [String] {
+        let (_, handle) = try held(token)
+        guard value.utf8.count <= 2000 else { throw Outcome.arguments }
+        _ = try prove(handle)
+        let (element, node, _) = try locate(handle, index)
+        guard editable.contains(element.role), !flag(node, "disabled"), !flag(node, "readonly") else { throw Outcome.notEditable }
+        guard !protected(try describe(element.backend, handle).attributes) else { throw Outcome.protectedField }
+        try guarded(handle, prepare: {
+            _ = try self.link.call(.focus, ["backendNodeId": element.backend], on: handle.channel, until: self.deadline)
+            // Text goes only to the field that was chosen: focus must really have landed there.
+            guard try self.tree(handle).contains(where: { $0["backendDOMNodeId"] as? Int == element.backend && flag($0, "focused") })
+            else { throw Outcome.notEditable }
+        }) {
+            var all: Fields = ["type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65,
+                               "modifiers": 4, "commands": ["selectAll"]]
+            _ = try self.link.call(.key, all, on: handle.channel, until: self.deadline)
+            all["type"] = "keyUp"
+            all["commands"] = nil
+            _ = try self.link.call(.key, all, on: handle.channel, until: self.deadline)
+            _ = try self.link.call(.insert, ["text": value], on: handle.channel, until: self.deadline)
+        }
+        return ["TYPED"]
+    }
+
+    private func press(_ key: Fields, _ handle: Handle) throws {
+        var down = key
+        down["type"] = key["text"] == nil ? "rawKeyDown" : "keyDown"
+        _ = try link.call(.key, down, on: handle.channel, until: deadline)
+        var up = key
+        up["type"] = "keyUp"
+        up["text"] = nil
+        _ = try link.call(.key, up, on: handle.channel, until: deadline)
+    }
+
+    // Input goes out only after a fresh proof, and a page that opens a window ends the session.
+    private func guarded(_ handle: Handle, prepare: () throws -> Void = {}, _ input: () throws -> Void) throws {
+        let before = desk.front()
+        try prepare()
+        var known = Set(try prove(handle).map(\.id))
+        try input()
+        for _ in 0..<8 {
+            desk.pause(0.05)
+            let fresh = try tabs().filter { !known.contains($0.id) }
+            guard !fresh.isEmpty else { continue }
+            let mine = fresh.filter { $0.opener == handle.target }
+            let forward = desk.front() == chrome.pid && before != chrome.pid
+            known.formUnion(fresh.map(\.id))
+            guard !mine.isEmpty || forward else { continue }
+            var note = "FOCUS NOT_ATTRIBUTED"
+            if !mine.isEmpty {
+                for tab in mine { _ = try? link.call(.shut, ["targetId": tab.id], until: deadline) }
+                note = "POPUP_CLOSED"
+                if forward, let before { note = desk.activate(before) ? "FOCUS RESTORED" : "FOCUS NOT_RESTORED" }
+            }
+            shutdown()
+            link.notes.append(note)
+            throw Outcome.focusTaken
+        }
+    }
+}
