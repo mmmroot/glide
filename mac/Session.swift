@@ -244,7 +244,7 @@ struct Desk {
     var drop: (String) -> Void = { _ in }
 }
 
-struct Element: Equatable {
+struct Element: Hashable {
     let backend: Int
     let role: String
     let name: String
@@ -253,6 +253,17 @@ struct Element: Equatable {
 private let interactive: Set<String> = ["button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
                                         "switch", "tab", "menuitem", "option", "slider", "spinbutton"]
 private let editable: Set<String> = ["textbox", "searchbox", "combobox", "spinbutton"]
+
+// One line of a page's listing, without the number of its control.
+struct Line: Hashable {
+    let text: String
+    var element: Element?
+}
+
+// What a page draws and no text tells.
+func draws(_ node: Fields) -> Bool {
+    node["ignored"] as? Bool != true && ["canvas", "video", "embeddedobject", "pluginobject"].contains(text(node, "role").lowercased())
+}
 
 private func text(_ node: Fields, _ key: String) -> String {
     guard let value = (node[key] as? Fields)?["value"] else { return "" }
@@ -263,6 +274,20 @@ private func flag(_ node: Fields, _ name: String) -> Bool {
     (node["properties"] as? [Fields] ?? []).contains {
         $0["name"] as? String == name && (($0["value"] as? Fields)?["value"] as? Bool) == true
     }
+}
+
+// The states a person would see on a control. Chrome gives some as text and some as true or false.
+private func states(_ node: Fields) -> String {
+    let words = ["checked": ["true": "checked", "false": "unchecked", "mixed": "mixed"],
+                 "pressed": ["true": "pressed", "false": "unpressed", "mixed": "mixed"],
+                 "expanded": ["true": "expanded", "false": "collapsed"], "selected": ["true": "selected"],
+                 "invalid": ["true": "invalid", "grammar": "invalid", "spelling": "invalid"]]
+    var said = [String: String]()
+    for property in node["properties"] as? [Fields] ?? [] {
+        guard let name = property["name"] as? String, let value = (property["value"] as? Fields)?["value"] else { continue }
+        said[name] = words[name]?[value as? String ?? ((value as? Bool).map { $0 ? "true" : "false" } ?? "")]
+    }
+    return ["checked", "pressed", "expanded", "selected", "invalid"].compactMap { said[$0].map { " " + $0 } }.joined()
 }
 
 private func attributes(_ node: Fields) -> [String: String] {
@@ -288,8 +313,8 @@ private func opensTab(_ name: String, _ attributes: [String: String], control: B
 }
 
 // Page-supplied text is data: one line, bounded, with nothing that could break the reply framing.
-func quoted(_ raw: String) -> String {
-    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.prefix(120).map {
+func quoted(_ raw: String, limit: Int = 120) -> String {
+    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.prefix(limit).map {
         [.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) ? " " : $0
     }))
     return "\"" + clean.replacingOccurrences(of: "\\", with: "\\\\")
@@ -302,43 +327,77 @@ func protected(_ attributes: [String: String]) -> Bool {
     return kind == "password" || hints.contains { $0.contains("password") || $0 == "one-time-code" || $0.hasPrefix("cc-") }
 }
 
-func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> (lines: [String], elements: [Element]) {
+private func topmost(_ node: Fields) -> Bool { node["parentId"] == nil || node["parentId"] is NSNull }
+
+// The page's document: the one node at the top of the tree. None or several name no document, and none is ever the
+// same as another.
+func root(_ nodes: [Fields]) -> Int? {
+    let tops = nodes.filter { topmost($0) && text($0, "role") == "RootWebArea" }
+    return tops.count == 1 ? tops[0]["backendDOMNodeId"] as? Int : nil
+}
+
+// Everything the page names, in its order: controls, headings, texts, named images, and that something is drawn.
+func outline(_ nodes: [Fields], secret: (Int) throws -> Bool) throws -> [Line] {
     var byID = [String: Fields]()
     for node in nodes { if let id = node["nodeId"] as? String, byID[id] == nil { byID[id] = node } }
-    guard let root = nodes.first(where: { $0["parentId"] == nil })?["nodeId"] as? String else { return ([], []) }
-    var lines = [String](), elements = [Element](), seen = Set<String>(), asked = 0
+    guard let root = nodes.first(where: topmost)?["nodeId"] as? String else { return [] }
+    var lines = [Line](), seen = Set<String>(), asked = 0
     var stack = [(root, false)]
     while let (id, inside) = stack.popLast() {
         guard seen.insert(id).inserted, seen.count <= 20_000, let node = byID[id] else { continue }
         var within = inside
         if node["ignored"] as? Bool != true {
-            let role = text(node, "role"), name = text(node, "name")
-            var line: String?
+            let role = text(node, "role"), raw = text(node, "name"), name = quoted(raw, limit: 500)
+            let blank = raw.allSatisfy(\.isWhitespace)
             if interactive.contains(role), let backend = node["backendDOMNodeId"] as? Int {
-                elements.append(Element(backend: backend, role: role, name: name))
-                var entry = "[\(elements.count)] \(role) \(quoted(name))"
+                var entry = "\(role) \(name)"
                 let value = text(node, "value")
-                if editable.contains(role) || role == "slider", !value.isEmpty, asked < 40 {
+                if editable.contains(role) || role == "slider", !value.isEmpty {
                     asked += 1
-                    entry += try secret(backend) ? " protected" : " value=\(quoted(value))"
+                    entry += asked > 40 ? " value not shown" : try secret(backend) ? " protected" : " value=\(quoted(value, limit: 500))"
                 }
+                entry += states(node)
                 if flag(node, "disabled") { entry += " disabled" }
-                line = entry
+                if flag(node, "focused") { entry += " focused" }  // The last word: `changes` looks for it there.
+                lines.append(Line(text: entry, element: Element(backend: backend, role: role, name: raw)))
                 within = true
             } else if role == "heading" {
-                line = "heading \(quoted(name))"
+                lines.append(Line(text: "heading \(name)"))
                 within = true
-            } else if role == "StaticText", !inside, name.contains(where: { !$0.isWhitespace }) {
-                line = "text \(quoted(name))"
-            }
-            if let line {
-                guard lines.count < 400 else { return (lines + ["TRUNCATED"], elements) }
-                lines.append(line)
+            } else if draws(node) {
+                lines.append(Line(text: "drawn \(role.lowercased()) \(name)"))
+            } else if ["image", "img"].contains(role), !inside, !blank {
+                lines.append(Line(text: "image \(name)"))
+            } else if role == "StaticText", !inside, !blank {
+                lines.append(Line(text: "text \(name)"))
             }
         }
         for child in (node["childIds"] as? [String] ?? []).reversed() { stack.append((child, within)) }
     }
-    return (lines, elements)
+    return lines
+}
+
+// What fits into one reply. `next` tells the operator where the rest begins, for a listing that can be continued.
+func bounded(_ lines: [String], from start: Int = 1, next: Bool = false) -> [String] {
+    var reply = [String](), left = 20_000
+    for index in lines.indices.dropFirst(start - 1) {
+        left -= lines[index].unicodeScalars.count
+        guard reply.count < 400, left >= 0 || reply.isEmpty else {
+            return reply + ["TRUNCATED" + (next ? " \(index + 1) \(lines.count)" : "")]
+        }
+        reply.append(lines[index])
+    }
+    return reply
+}
+
+// The lines of `lines` that `others` does not have, or has fewer of, in their order.
+func missing(_ lines: [Line], in others: [Line]) -> [Line] {
+    var left = Dictionary(others.map { ($0, 1) }, uniquingKeysWith: +)
+    return lines.filter {
+        guard let count = left[$0], count > 0 else { return true }
+        left[$0] = count - 1
+        return false
+    }
 }
 
 // Whether a picture of this page could show what `observe` never prints: a password, one-time-code or card field
@@ -516,8 +575,18 @@ final class Session {
         let owned: Bool
         // For a frame taken with `frame`: the handle of the tab it sits in.
         var tab: Int?
-        var elements = [Element]()
+        // Every control listed so far in this document, by its number. A number is never given twice.
+        var elements = [Int: Element]()
+        var numbers = [Element: Int]()
+        var issued = 0
+        var reading: Reading?
         var view: View?
+    }
+
+    // What the page said when it was last looked at: its document, and all its lines.
+    private struct Reading: Equatable {
+        let root: Int?
+        let lines: [Line]
     }
 
     // Which part of the page the window shows, in the page's own pixels.
@@ -706,14 +775,20 @@ final class Session {
             guard found.count == 1 else { throw Outcome.ambiguous }
             guard !handles.values.contains(where: { $0.target == frame.id }) else { throw Outcome.arguments }
             return ["FRAMED h\(try adopt(frame.id, origin, owned: false, tab: id))"]
-        case ("observe", 2):
+        case ("observe", 2), ("observe", 3):
             let (id, handle) = try held(fields[1])
-            // Frames directly in a tab's page, by site only: the operator decides which one to take.
-            let frames = try prove(handle).filter { handle.tab == nil && $0.parent == handle.target }
-                .compactMap { Origin($0.url)?.address }.sorted().prefix(20).map { "frame \(quoted($0))" }
-            let (lines, elements) = try outline(try tree(handle)) { protected(try self.describe($0, handle).attributes) }
-            handles[id]?.elements = elements
-            return frames + lines
+            guard let start = fields.count == 2 ? 1 : canonicalID(fields[2]).map({ Int($0) }), start > 0 else { throw Outcome.arguments }
+            return bounded(remember(try look(handle), of: id), from: start, next: true)
+        case ("find", 3...):
+            let (id, handle) = try held(fields[1]), words = fields.dropFirst(2).filter { !$0.isEmpty }
+            guard !words.isEmpty else { throw Outcome.arguments }
+            let found = remember(try look(handle), of: id).filter { line in
+                words.allSatisfy { line.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+            }
+            guard !found.isEmpty else { throw Outcome.notFound }
+            return bounded(found)
+        case ("changes", 2): return try changes(fields[1])
+        case ("picture", 3) where fields[2] == "anyway": return [try picture(fields[1], anyway: true)]
         case ("picture", 2): return [try picture(fields[1])]
         case ("point", 4): return try point(fields[1], fields[2], fields[3])
         case ("click", 3): return try click(fields[1], fields[2])
@@ -746,6 +821,77 @@ final class Session {
         }
     }
 
+    // One reading of a page or frame, with the proof right before it. Frames directly in a tab's page are told by
+    // their site only: the operator decides which one to take.
+    private func look(_ handle: Handle) throws -> Reading {
+        let frames = try prove(handle).filter { handle.tab == nil && $0.parent == handle.target }
+            .compactMap { Origin($0.url)?.address }.sorted().prefix(20).map { Line(text: "frame \(quoted($0))") }
+        let nodes = try tree(handle)
+        // A field that is gone by now is a page in motion, not a wrong number of the operator.
+        do { return Reading(root: root(nodes), lines: frames + (try outline(nodes) { protected(try self.describe($0, handle).attributes) })) }
+        catch Outcome.stale { throw Outcome.incomplete }
+    }
+
+    // Keeps a reading as the latest one and answers its lines with their numbers. A control keeps its number while the
+    // document, the node, its role and its name are the same; a number that is gone is not given to another control.
+    private func remember(_ reading: Reading, of id: Int) -> [String] {
+        guard var handle = handles[id] else { return [] }
+        let same = reading.root != nil && reading.root == handle.reading?.root
+        if !same || handle.elements.count > 100_000 {
+            // What is still on the page keeps its number.
+            let present = same ? Set(reading.lines.compactMap(\.element)) : []
+            handle.elements = handle.elements.filter { present.contains($0.value) }
+            handle.numbers = handle.numbers.filter { present.contains($0.key) }
+        }
+        for case let element? in reading.lines.map(\.element) where handle.numbers[element] == nil {
+            handle.issued += 1
+            handle.numbers[element] = handle.issued
+            handle.elements[handle.issued] = element
+        }
+        handle.reading = reading
+        handles[id] = handle
+        return reading.lines.map { written($0, handle) }
+    }
+
+    private func written(_ line: Line, _ handle: Handle) -> String {
+        line.element.map { "[\(handle.numbers[$0] ?? 0)] " + line.text } ?? line.text
+    }
+
+    // What went and what came since the latest reading, once the page has been the same for 0.25 s. An operator's next
+    // look costs seconds, so something new is waited for (2 s), and so is a page that goes on changing (5 s). That the
+    // focus moved is told but is nothing new: every click does that, long before the page answers it. The proof before
+    // every reading is also the window check still owed for the step before.
+    private func changes(_ token: String) throws -> [String] {
+        let (id, handle) = try held(token), begun = desk.now()
+        guard let old = handle.reading else { throw Outcome.stale }
+        func words(_ reading: Reading) -> [Line] {
+            reading.lines.map { $0.text.hasSuffix(" focused") ? Line(text: String($0.text.dropLast(8)), element: $0.element) : $0 }
+        }
+        var now: Reading?, since = begun, quiet = false
+        while !quiet, now == nil || desk.now() - begun < 5 {
+            if now != nil { desk.pause(0.1) }
+            do {
+                let next = try look(handle)
+                if next != now { since = desk.now() }
+                now = next
+                let new = next.root != old.root || words(next) != words(old)
+                quiet = desk.now() - since >= 0.25 && !next.lines.isEmpty && (new || desk.now() - begun >= 2)
+            } catch Outcome.incomplete where !link.closed && (now != nil || desk.now() - begun < 5) {
+                // A page that is just being loaded cannot be read for a moment. It is not quiet either.
+                since = desk.now()
+                if now == nil { desk.pause(0.1) }
+            }
+        }
+        _ = try prove(handle)
+        guard let now else { throw Outcome.incomplete }
+        let end = quiet ? [] : ["STILL_CHANGING"]
+        guard old.root != nil, old.root == now.root else { return ["NEW PAGE"] + bounded(remember(now, of: id), next: true) + end }
+        let gone = missing(old.lines, in: now.lines).map { "- " + written($0, handle) }
+        _ = remember(now, of: id)
+        let came = missing(now.lines, in: old.lines).map { "+ " + written($0, handles[id] ?? handle) }
+        return (gone.isEmpty && came.isEmpty ? ["NO_CHANGES"] : bounded(gone + came)) + end
+    }
+
     // Lets go of a frame. It may be gone already, with its page, so a failure does not count; a lost connection is
     // noticed by the command itself.
     private func release(_ id: Int) {
@@ -756,11 +902,13 @@ final class Session {
 
     // A picture of the tab's page area, stored by the desk. It is a read: nothing is sent to the page. Nothing is
     // stored unless the tab is on its origin and shows no protected value, both before and after the capture. The
-    // same goes for the frames taken in it.
-    private func picture(_ token: String) throws -> String {
+    // same goes for the frames taken in it. And none is taken of a page that draws nothing: its text tells more, in
+    // fewer steps, unless the operator says that only a picture will do.
+    private func picture(_ token: String, anyway: Bool = false) throws -> String {
         let (id, handle) = try held(token)
         guard handle.tab == nil else { throw Outcome.arguments }
         let shown = [id] + handles.keys.filter { handles[$0]?.tab == id }.sorted()
+        var drawn = anyway
         // Answers what the window shows of the page and of each frame, without those of which that cannot be told:
         // for them the picture is only to look at.
         func clear() throws -> [Int: (Sight, Int, [Double])] {
@@ -777,6 +925,7 @@ final class Session {
         func look(_ part: Handle) throws -> (Sight, Int, [Double])? {
             let nodes = try tree(part)
             try unprotected(nodes, part)
+            if !drawn { drawn = try nodes.contains(where: draws) || drawsUnnamed(nodes, part) }
             do {
                 let sight = try sight(part), corner = part.tab == nil ? nil : try place(part, sight, in: handle)
                 return root(nodes).map { (sight, $0, corner.map { [$0.left, $0.top] } ?? []) }
@@ -786,6 +935,7 @@ final class Session {
             }
         }
         let first = try clear()
+        guard drawn else { throw Outcome.readInstead }
         // The capture gets 5 s of the command's time, and the second look keeps the rest.
         let limit = deadline
         deadline = min(limit, desk.now() + 5)
@@ -811,6 +961,33 @@ final class Session {
             for (id, handle) in handles where handle.view?.path == oldest { handles[id]?.view = nil }
         }
         return "PICTURE \(size.width) \(size.height) \(path)"
+    }
+
+    // A drawing without a name (most games) is in no tree at all. It is looked for in the document itself and counts
+    // when it takes up room on the page, be it only 32 by 32 pixels.
+    private func drawsUnnamed(_ nodes: [Fields], _ part: Handle) throws -> Bool {
+        guard let top = root(nodes) else { return false }
+        guard let page = try link.call(.describe, ["backendNodeId": top, "depth": -1, "pierce": true], on: part.channel,
+                                       until: deadline)["node"] as? Fields else { throw Outcome.incomplete }
+        var queue = [page], found = [Int]()
+        while let node = queue.popLast() {
+            if ["CANVAS", "VIDEO", "EMBED", "OBJECT"].contains((node["nodeName"] as? String ?? "").uppercased()),
+               let backend = node["backendNodeId"] as? Int { found.append(backend) }
+            queue += (node["children"] as? [Fields] ?? []) + (node["shadowRoots"] as? [Fields] ?? [])
+            if let inner = node["contentDocument"] as? Fields { queue.append(inner) }
+        }
+        // So many are not asked about one by one: that page draws.
+        if found.count > 50 { return true }
+        return try found.contains { backend in
+            let answer = try? link.call(.quads, ["backendNodeId": backend], on: part.channel, until: deadline)
+            // Chrome refuses the question for a hidden one. Without the time to ask, nothing is known.
+            guard answer != nil || desk.now() < deadline else { throw Outcome.incomplete }
+            let quads = answer?["quads"] as? [[Double]] ?? []
+            return quads.contains { quad in
+                let across = stride(from: 0, to: quad.count, by: 2).map { quad[$0] }, down = stride(from: 1, to: quad.count, by: 2).map { quad[$0] }
+                return (across.max() ?? 0) - (across.min() ?? 0) >= 32 && (down.max() ?? 0) - (down.min() ?? 0) >= 32
+            }
+        }
     }
 
     // Refuses a page or frame that holds a value in a password, one-time-code or card field.
@@ -1056,14 +1233,6 @@ final class Session {
         }
     }
 
-    private func topmost(_ node: Fields) -> Bool { node["parentId"] == nil || node["parentId"] is NSNull }
-
-    // The page's document: the one node at the top of the tree. None or several name no document.
-    private func root(_ nodes: [Fields]) -> Int? {
-        let tops = nodes.filter { topmost($0) && text($0, "role") == "RootWebArea" }
-        return tops.count == 1 ? tops[0]["backendDOMNodeId"] as? Int : nil
-    }
-
     // `inside` is the node and what it contains in its own document; `opens` is the part of it that sits in a new-tab link or form.
     private func describe(_ backend: Int, _ handle: Handle, deep: Bool = false) throws
         -> (name: String, attributes: [String: String], inside: Set<Int>, opens: Set<Int>) {
@@ -1092,10 +1261,10 @@ final class Session {
 
     // The numbered element must still be the same thing the operator saw.
     private func chosen(_ handle: Handle, _ index: String) throws -> Element {
-        guard index.range(of: #"\A[1-9][0-9]{0,3}\z"#, options: .regularExpression) != nil, let number = Int(index)
+        guard index.range(of: #"\A[1-9][0-9]{0,8}\z"#, options: .regularExpression) != nil, let number = Int(index)
         else { throw Outcome.arguments }
-        guard number <= handle.elements.count else { throw Outcome.stale }
-        return handle.elements[number - 1]
+        guard let element = handle.elements[number] else { throw Outcome.stale }
+        return element
     }
 
     private func locate(_ handle: Handle, _ index: String) throws -> (Element, Fields, [Fields]) {
