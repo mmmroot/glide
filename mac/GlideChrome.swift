@@ -224,7 +224,9 @@ private final class Socket: Wire {
         let sent = DispatchSemaphore(value: 0)
         var failed = true
         task.send(.string(text)) { failed = $0 != nil; sent.signal() }
-        guard sent.wait(timeout: .now() + remaining) == .success, !failed else { throw Outcome.incomplete }
+        guard sent.wait(timeout: .now() + remaining) == .success else { throw Outcome.incomplete }
+        // A send that fails means the connection is gone, whether or not the reading side has heard of it yet.
+        guard !failed else { throw Outcome.identity }
     }
 
     func receive(until deadline: TimeInterval) throws -> String {
