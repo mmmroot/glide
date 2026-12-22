@@ -289,10 +289,10 @@ private func opensTab(_ name: String, _ attributes: [String: String], control: B
 
 // Page-supplied text is data: one line, bounded, with nothing that could break the reply framing.
 func quoted(_ raw: String) -> String {
-    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.map {
+    let clean = String(String.UnicodeScalarView(raw.unicodeScalars.prefix(120).map {
         [.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) ? " " : $0
     }))
-    return "\"" + String(clean.prefix(120)).replacingOccurrences(of: "\\", with: "\\\\")
+    return "\"" + clean.replacingOccurrences(of: "\\", with: "\\\\")
         .replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
 
@@ -408,16 +408,18 @@ func withoutTokens(_ text: String) -> String {
     }
 }
 
-// A value from a page without what its own names say is a secret, also inside text that is itself JSON.
-func withoutSecrets(_ value: Any, named name: String = "", secret: Bool = false, depth: Int = 0) -> Any {
+// A value from a page without what its own names say is a secret, also inside text that is itself JSON. `nesting` counts
+// lists and objects in each other, through such text too: a page must not decide how deep this calls itself.
+func withoutSecrets(_ value: Any, named name: String = "", secret: Bool = false, depth: Int = 0, nesting: Int = 0) -> Any {
+    if nesting >= 100, value is Fields || value is [Any] { return "protected" }
     let key = name.lowercased().filter { !"_-. ".contains($0) }
     let secret = secret || ["password", "passwd", "passphrase", "secret", "mnemonic", "seedphrase"].contains(where: key.contains)
     if let fields = value as? Fields {
         return fields.reduce(into: Fields()) {
-            $0[withoutTokens($1.key)] = withoutSecrets($1.value, named: $1.key, secret: secret, depth: depth)
+            $0[withoutTokens($1.key)] = withoutSecrets($1.value, named: $1.key, secret: secret, depth: depth, nesting: nesting + 1)
         }
     }
-    if let list = value as? [Any] { return list.map { withoutSecrets($0, secret: secret, depth: depth) } }
+    if let list = value as? [Any] { return list.map { withoutSecrets($0, secret: secret, depth: depth, nesting: nesting + 1) } }
     guard let text = value as? String else {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return value }
         return secret ? "protected" : depth == 0 ? short(number) : number
@@ -428,7 +430,7 @@ func withoutSecrets(_ value: Any, named name: String = "", secret: Bool = false,
     if let first = text.first(where: { !$0.isWhitespace }), "{[".contains(first),
        let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
         guard depth < 4 else { return "protected" }
-        let clean = withoutSecrets(inner, depth: depth + 1)
+        let clean = withoutSecrets(inner, depth: depth + 1, nesting: nesting)
         if !(clean as AnyObject).isEqual(inner) { return json(clean).map { String(decoding: $0, as: UTF8.self) } ?? "protected" }
     }
     return withoutTokens(text)
@@ -460,12 +462,12 @@ func shown(_ object: Fields) -> [String]? {
         guard object["type"] as? String == "undefined" else { return nil }
         line = "undefined"
     }
-    // Nothing a page says can break the line or hide in it.
-    let start = line.prefix(20_000), plain = start.unicodeScalars.map {
+    // Nothing a page says can break the line or hide in it. (Counted in scalars: one Character can hold any number.)
+    let scalars = line.unicodeScalars, start = scalars.prefix(20_000), plain = start.map {
         [.format, .control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
             ? String($0).utf16.map { String(format: "\\u%04x", $0) }.joined() : String($0)
-    }.joined()
-    return ["VALUE \(plain.prefix(20_000))"] + (start.endIndex < line.endIndex || plain.count > 20_000 ? ["TRUNCATED"] : [])
+    }.joined().unicodeScalars
+    return ["VALUE \(String(plain.prefix(20_000)))"] + (start.endIndex < scalars.endIndex || plain.count > 20_000 ? ["TRUNCATED"] : [])
 }
 
 // The pixel size of a PNG, read from its first chunk. Nil for anything that does not begin as a PNG must.
