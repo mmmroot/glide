@@ -1569,10 +1569,15 @@ func pictureChecks() {
         expect(rule([ax("1", role, "Field", backend: 8, value: "1")], secret: [8]) && asked == [8])
         expect(rule([ax("1", role, "Field", value: "1")]) && asked == [])
     }
-    // A value in a shape that is not understood is still a value; no value and an empty text are not.
-    for (value, holds) in [(["type": "string", "value": ["a": 1]], true), (["type": "string", "value": [1]], true), ("loose", true), ([1], true),
-                           (7, true), (["type": "number", "value": 0], true), (["type": "boolean", "value": false], true),
-                           (["type": "string", "value": "x"], true), (["type": "string", "value": ""], false), (["type": "string"], false),
+    // A value in a shape that is not understood is still a value. Only no value at all, and the one shape that
+    // says "empty" with nothing beside it, are not.
+    let deep: [String: Any] = ["type": "string", "value": "", "sources": [["value": ["type": "string", "value": "x"]]]]
+    for (value, holds) in [(["type": "string", "value": ["a": 1]], true), (["type": "string", "value": [1]], true), ("loose", true), ("", true),
+                           ([1], true), (7, true), (["type": "number", "value": 0], true), (["type": "boolean", "value": false], true),
+                           (["type": "string", "value": "x"], true), ([String: Any](), true), (["raw": "x"], true), (["type": 7], true),
+                           (["value": ""], true), (["type": "string", "other": "x"], true), (["type": 7, "value": ""], true),
+                           (["type": "string", "value": NSNull(), "other": "x"], true), (deep, true),
+                           (["type": "string", "value": ""], false), (["type": "string"], false),
                            (["type": "string", "value": NSNull()], false), (NSNull(), false)] as [(Any, Bool)] {
         var node = ax("1", "textbox", "Field", backend: 8)
         node["value"] = value
