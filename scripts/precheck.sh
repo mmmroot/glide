@@ -9,7 +9,7 @@ else
     git show --check --format= HEAD
 fi
 # The README states how many protocol methods there are; it must be the number in the code.
-[[ $(sed -n '/^enum Method/,/^}/p' mac/Session.swift | grep -c '^    case ') == 22 ]] && grep -q 'only the twenty-two methods in `Method`' mac/README.md \
+[[ $(sed -n '/^enum Method/,/^}/p' mac/Session.swift | grep -c '^    case ') == 23 ]] && grep -q 'only the twenty-three methods in `Method`' mac/README.md \
     || { echo 'The method count in mac/README.md and scripts/precheck.sh must match `Method` in mac/Session.swift' >&2; exit 1; }
 [[ $(uname -sm) == 'Darwin arm64' ]] || { echo 'Requires Apple silicon macOS' >&2; exit 1; }
 python3 -B examples/twetris/test_play.py

@@ -6,7 +6,7 @@ body { height: 4000px }
 .spot { position: absolute; top: 400px; width: 200px; height: 120px; border: 0; background: #dde }
 </style>
 <h1>Canvas</h1>
-<p><button id="add">Add one</button> <button id="fill">Fill code</button> <label>Code <input id="code" autocomplete="one-time-code"></label></p>
+<p><button id="add">Add one</button> <button id="fill">Fill code</button> <label>Code <input id="code" autocomplete="one-time-code"></label> <select id="pick" aria-label="Pick"><option>one<option>two</select></p>
 <canvas id="board" width="600" height="200" style="border: 1px solid #000"></canvas>
 <!-- What a point click is tried on, each at a fixed place: a plain canvas, frames of this and of another site, and
      a canvas inside a link that opens a new tab. What arrived is listed below, so no picture has to be opened. -->
@@ -16,6 +16,7 @@ body { height: 4000px }
 <p id="framed"></p>
 <p id="told"></p>
 <p id="rolled"></p>
+<p id="picked"></p>
 <canvas class="spot" id="plain" style="left: 20px"></canvas>
 <iframe class="spot" src="inner.html" style="left: 240px"></iframe>
 <iframe class="spot" id="elsewhere" style="left: 460px"></iframe>
@@ -54,5 +55,8 @@ addEventListener('message', event => { if (String(event.data).startsWith('glide 
 addEventListener('resize', size);
 const rolled = () => list('rolled', 'rolled ' + Math.round(scrollY));
 addEventListener('scroll', rolled);
-rolled(); size(); list('pad', 'pad 0'); list('last', 'last none'); list('framed', 'framed 0'); list('told', 'board none');
+// What page script is tried on: the page's own data, and a control that real input does not reach.
+const store = { count: 3, price: 0.1, names: ['a', 'b'], password: 'made up' };
+document.getElementById('pick').onchange = event => list('picked', 'picked ' + event.target.value);
+rolled(); size(); list('picked', 'picked none'); list('pad', 'pad 0'); list('last', 'last none'); list('framed', 'framed 0'); list('told', 'board none');
 </script>
