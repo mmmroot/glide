@@ -12,6 +12,7 @@ fi
 [[ $(sed -n '/^enum Method/,/^}/p' mac/Session.swift | grep -c '^    case ') == 22 ]] && grep -q 'only the twenty-two methods in `Method`' mac/README.md \
     || { echo 'The method count in mac/README.md and scripts/precheck.sh must match `Method` in mac/Session.swift' >&2; exit 1; }
 [[ $(uname -sm) == 'Darwin arm64' ]] || { echo 'Requires Apple silicon macOS' >&2; exit 1; }
+python3 -B examples/twetris/test_play.py
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 options=(-swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors)
