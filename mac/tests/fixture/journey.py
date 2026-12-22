@@ -13,7 +13,7 @@ With `popup` it then clicks the fixture's "Late popup" button, which opens a win
 brings Chrome to the front for a moment, on purpose: the session has to close the window, hand focus back to the
 application that was in front, and report it with the next command. Run it only when that moment is acceptable.
 """
-import re, statistics, subprocess, sys, time
+import atexit, re, statistics, subprocess, sys, time
 
 binary, port = sys.argv[1], int(sys.argv[2])
 page = f'http://127.0.0.1:{port}/fixture/'
@@ -28,6 +28,17 @@ def front():
 
 session = subprocess.Popen([binary, 'session'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 count = 0
+
+
+@atexit.register
+def finish():
+    # End of input ends the session; it closes the tabs it opened before this script is gone.
+    session.stdin.close()
+    try:
+        session.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        session.kill()
+
 
 
 def run(line):

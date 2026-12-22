@@ -253,19 +253,11 @@ private func briefly<T>(_ check: () throws -> T) throws -> T {
                  turn: { Thread.sleep(forTimeInterval: 0.002) }, check)
 }
 
-private final class Answer<T>: @unchecked Sendable { var value: T? }
-
 // AppKit's answers about other applications are current only on the main thread while its run loop runs. Measured:
 // read from the session's thread, the frontmost application never changed for the life of the process. So every
 // such question is put on the main run loop, which runs for the whole session (see `sessionBesideRunLoop`).
 private func onMainLoop<T>(_ ask: @escaping () -> T) -> T? {
-    let answer = Answer<T>(), done = DispatchSemaphore(value: 0)
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
-        answer.value = ask()
-        done.signal()
-    }
-    CFRunLoopWakeUp(CFRunLoopGetMain())
-    return done.wait(timeout: .now() + 1) == .success ? answer.value : nil
+    asked(on: CFRunLoopGetMain(), within: 1, ask)
 }
 
 private func runSession() throws {
@@ -290,8 +282,12 @@ private func runSession() throws {
         front: { onMainLoop { NSWorkspace.shared.frontmostApplication?.processIdentifier } ?? nil },
         activate: { pid in
             (try? briefly { () throws -> Bool in
-                guard let done = onMainLoop({ NSRunningApplication(processIdentifier: pid)?.activate() }),
-                      let activated = done else { throw Outcome.identity }
+                // Every try, also a repeated one, activates only while the validated Chrome is the one in front.
+                guard let done = onMainLoop({ () -> Bool? in
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.pid,
+                          (try? chrome.stillRunning()) != nil else { return false }
+                    return NSRunningApplication(processIdentifier: pid)?.activate()
+                }), let activated = done else { throw Outcome.identity }
                 return activated
             }) ?? false
         },
