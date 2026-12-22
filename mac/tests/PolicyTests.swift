@@ -402,6 +402,7 @@ enum Tests {
         }
         try tabChecks()
         try sessionChecks()
+        try serveChecks()
         print("Glide Chrome policy passed")
     }
 }

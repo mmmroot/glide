@@ -192,8 +192,10 @@ private final class Socket: Wire {
     private let lock = NSLock()
     private let arrived = DispatchSemaphore(value: 0)
     private var inbox = [String?]()
+    private let onClose: (() -> Void)?
 
-    init(port: Int, path: String) throws {
+    init(port: Int, path: String, onClose: (() -> Void)? = nil) throws {
+        self.onClose = onClose
         guard let url = URL(string: "ws://127.0.0.1:\(port)\(path)") else { throw Outcome.debugging }
         let settings = URLSessionConfiguration.ephemeral
         settings.connectionProxyDictionary = [:]
@@ -213,7 +215,7 @@ private final class Socket: Wire {
             self.inbox.append(text)
             self.lock.unlock()
             self.arrived.signal()
-            if text != nil { self.listen() }
+            if text != nil { self.listen() } else { self.onClose?() }
         }
     }
 
@@ -248,6 +250,21 @@ private final class Socket: Wire {
         return text
     }
 
+    // A WebSocket ping, no protocol method: it shows the connection alive and keeps it from idling out.
+    func ping(within limit: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0), result = Asked<Bool>()
+        task.sendPing { error in
+            result.lock.lock()
+            result.value = error == nil
+            result.lock.unlock()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + limit)
+        result.lock.lock()
+        defer { result.lock.unlock() }
+        return result.value == true
+    }
+
     func stop() { task.cancel(with: .goingAway, reason: nil) }
 }
 
@@ -268,17 +285,19 @@ private func onMainLoop<T>(_ ask: @escaping () -> T) -> T? {
     asked(on: CFRunLoopGetMain(), within: 1, ask)
 }
 
-private func runSession() throws {
-    alarm(0)
-    signal(SIGPIPE, SIG_IGN)
+// `kept` is nil for `session`, which reads its commands from standard input and ends after ten idle minutes. With
+// it this is `serve`: commands come from the socket, there is no idle limit, and `stop` carries SIGTERM and SIGINT.
+private func runSession(kept: Kept?, inbox: Inbox, stop: Stop) throws {
     guard let found = onMainLoop({ Result { try Chrome.running(accessibility: false) } }) else { throw Outcome.identity }
     let chrome = try found.get()
     let identity = ProcessIdentity(pid: chrome.pid, launch: chrome.launch, bundle: chrome.bundle)
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     let endpoint = try debugEndpoint(ownedSmallFile(home + "/Library/Application Support/Google/Chrome/DevToolsActivePort"))
     guard listens(chrome.pid, on: endpoint.port) else { throw Outcome.debugging }
-    let socket = try Socket(port: endpoint.port, path: endpoint.path)
+    let socket = try Socket(port: endpoint.port, path: endpoint.path, onClose: kept == nil ? nil : { inbox.put(.lost) })
     defer { socket.stop() }
+    // A stop that comes while Chrome still waits for the owner's Allow ends that wait.
+    stop.cancels { socket.stop() }
     let desk = Desk(
         identity: {
             try briefly {
@@ -287,7 +306,13 @@ private func runSession() throws {
             }
             return identity
         },
-        front: { onMainLoop { NSWorkspace.shared.frontmostApplication?.processIdentifier } ?? nil },
+        front: {
+            onMainLoop { () -> pid_t? in
+                guard let app = NSWorkspace.shared.frontmostApplication, handsBackTo(bundle: app.bundleIdentifier)
+                else { return nil }
+                return app.processIdentifier
+            } ?? nil
+        },
         activate: { pid in
             (try? briefly { () throws -> Bool in
                 // Every try, also a repeated one: the validated Chrome is still running, then it is still the one
@@ -304,37 +329,28 @@ private func runSession() throws {
         now: { ProcessInfo.processInfo.systemUptime },
         pause: { Thread.sleep(forTimeInterval: $0) })
     let session = Session(link: Link(socket), desk: desk, chrome: identity, debugPort: endpoint.port)
-    try session.ready(within: 120)
-    guard say(["READY"]) else { return }
-
-    let lock = NSLock(), waiting = DispatchSemaphore(value: 0)
-    var lines = [String?]()
-    Thread.detachNewThread {
-        while true {
-            let line = readLine(strippingNewline: true)
-            lock.lock()
-            lines.append(line)
-            lock.unlock()
-            waiting.signal()
-            if line == nil { return }
+    do { try session.ready(within: 120) } catch {
+        if stop.isRequested { return }
+        throw error
+    }
+    // From here a stop is an ordinary end: the tabs are released over the connection, which therefore stays.
+    stop.cancels(nil)
+    guard !stop.isRequested else { return }
+    if let kept {
+        try kept.listen()
+        guard !stop.isRequested, say(["READY"]) else { return }
+        Thread.detachNewThread { kept.accept { relay($0, to: inbox) } }
+    } else {
+        guard say(["READY"]) else { return }
+        Thread.detachNewThread {
+            while let line = readLine(strippingNewline: true) { inbox.put(.line(line, answer: say)) }
+            inbox.put(.end)
         }
     }
-    // Between commands the loop wakes only while a window check is owed; what it finds then is reported with the
-    // next command, so the loop goes on while that report waits.
-    var idleDeadline = ProcessInfo.processInfo.systemUptime + 600
-    while !session.over || session.owed,
-          let wait = nextWait(now: ProcessInfo.processInfo.systemUptime, watchEnd: session.watchEnd, idleDeadline: idleDeadline) {
-        guard waiting.wait(timeout: .now() + wait) == .success else {
-            session.tick()
-            continue
-        }
-        lock.lock()
-        let line = lines.removeFirst()
-        lock.unlock()
-        guard let line, say(session.run(line)) else { break }
-        idleDeadline = ProcessInfo.processInfo.systemUptime + 600
-    }
-    if !session.over { try? session.shutdown() }
+    let well = pump(session, idleLimit: kept == nil ? 600 : nil, now: { ProcessInfo.processInfo.systemUptime },
+                    alive: { kept == nil || ((try? desk.identity()) == identity && socket.ping(within: 5)) },
+                    next: inbox.next(within:))
+    if kept != nil, !well { throw Outcome.identity }
 }
 
 private final class Finish: @unchecked Sendable { var result: Result<Void, Error> = .success(()) }
@@ -342,11 +358,17 @@ private final class Finish: @unchecked Sendable { var result: Result<Void, Error
 // AppKit keeps the frontmost app and the list of running apps current only while the main run loop runs. For a
 // session it therefore runs on the main thread the whole time; the session works on a thread of its own and asks
 // its questions about applications through `onMainLoop`.
-private func sessionBesideRunLoop() throws {
+private func sessionBesideRunLoop(kept: Kept?) throws {
     alarm(0)
-    let finish = Finish()
+    let finish = Finish(), inbox = Inbox(), stop = Stop()
+    // Before any other thread exists. Only a kept session takes SIGTERM and SIGINT as "quit".
+    let signals = kept == nil ? [] : terminations {
+        stop.request()
+        inbox.put(.end)
+    }
+    defer { signals.forEach { $0.cancel() } }
     Thread.detachNewThread {
-        finish.result = Result { try runSession() }
+        finish.result = Result { try runSession(kept: kept, inbox: inbox, stop: stop) }
         // Queued on the loop, so finishing before the loop has started is not lost.
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { CFRunLoopStop(CFRunLoopGetMain()) }
         CFRunLoopWakeUp(CFRunLoopGetMain())
@@ -362,10 +384,25 @@ enum GlideChrome {
     @MainActor
     static func main() async {
         signal(SIGALRM) { _ in _exit(2) }
+        signal(SIGPIPE, SIG_IGN)
         alarm(25)
         do {
             let command = try Command(Array(CommandLine.arguments.dropFirst()))
-            if case .session = command { return try sessionBesideRunLoop() }
+            let support = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support"
+            if case .session = command { return try sessionBesideRunLoop(kept: nil) }
+            if case .serve = command {
+                // The lock comes first: a second `serve` ends here, before Chrome is asked anything.
+                let kept = try Kept(parent: support)
+                defer { kept.end() }
+                return try sessionBesideRunLoop(kept: kept)
+            }
+            if case .send = command {
+                alarm(45)
+                let lines = send(from: STDIN_FILENO, parent: support)
+                print(lines.joined(separator: "\n"))
+                if !doneLine(lines.last).ok { exit(2) }
+                return
+            }
             guard case let .observe(request) = command else {
                 guard let url = command.url else { throw Outcome.arguments }
                 let (chrome, tabs) = try Chrome.tabs(at: url, until: ProcessInfo.processInfo.systemUptime + 18)

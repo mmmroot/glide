@@ -988,7 +988,7 @@ func closedTabs(_ browser: Browser) -> [String] {
 // rules for how long a step is watched.
 func watchChecks() {
     // The loop's sleep.
-    expect(nextWait(now: 10, watchEnd: nil, idleDeadline: 600) == 590)
+    expect(nextWait(now: 10, watchEnd: nil, idleDeadline: 600) == 240 && nextWait(now: 400, watchEnd: nil, idleDeadline: 600) == 200)
     expect(nextWait(now: 600, watchEnd: nil, idleDeadline: 600) == nil && nextWait(now: 601, watchEnd: 601.2, idleDeadline: 600) == nil)
     expect(nextWait(now: 10, watchEnd: 10.4, idleDeadline: 600) == 0.05)
     expect(abs(nextWait(now: 10.38, watchEnd: 10.4, idleDeadline: 600)! - 0.02) < 1e-9)
