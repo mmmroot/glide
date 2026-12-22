@@ -349,9 +349,9 @@ final class Phone {
         try touch(spot(1), of: size, turn, .end)
     }
 
-    // Replaces what the field holds. Setting the text does not need the focus and an app may not notice it, so an x is
-    // typed after it and taken away again: to the app that is somebody editing, and it shows that keys arrive in this
-    // field. A protected field is emptied, and after the x typed into key by key; it is never read back.
+    // Replaces what the field holds. Setting the text does not need the focus and an app may not notice it, so an x (a
+    // 0 after text without letters, for a field of numbers) is typed after it and taken away again: to the app that is somebody editing, and it shows that keys arrive in this
+    // field. A protected field is emptied, and after that typed into key by key; it is never read back.
     private func type(_ text: String, into ref: String, _ lines: inout [String]) throws {
         let before = try read(), part = try locate(ref, in: before)
         guard fields.contains(part.role), part.enabled else { throw Outcome.notEditable }
@@ -371,7 +371,7 @@ final class Phone {
         }
         try screen.set(secret ? "" : text, in: part)
         try holds { secret ? $0.held == 0 : $0.value == text }
-        try screen.press(usage: 27, shift: false)
+        try screen.press(usage: text.contains(where: \.isLetter) ? 27 : 39, shift: false)
         try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && $0.value.hasPrefix(text) }
         try screen.press(usage: 42, shift: false)
         if secret {

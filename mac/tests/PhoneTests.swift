@@ -27,7 +27,12 @@ final class FakePhone: PhoneScreen {
            let part = parts.first(where: { $0.frame.offsetBy(dx: area.minX, dy: area.minY).contains(spot) }) { return part }
         return over.last { $0.frame.contains(spot) } ?? listed.last { $0.frame.contains(spot) } ?? app
     }
-    func again(_ part: Part) throws -> Part? { listed.first { $0.key == part.key } }
+    var became: String?         // The key of the element that took the place of the one asked for.
+    func again(_ part: Part) throws -> Part? {
+        var now = listed.first { $0.key == part.key }
+        if let became { now?.key = became }
+        return now
+    }
     func turn() throws -> Turn { turned }
     func touch(_ spot: CGPoint, _ contact: Contact) throws {
         touches.append((spot, contact))
@@ -161,8 +166,9 @@ enum PhoneTests {
         let pay = ref("Pay", one)
         let adds = one.run("find Add").lines.dropLast().map { String($0.dropFirst().prefix(5)) }
         expect(pay.count == 5 && Set(adds).count == 2, "look-alikes have names of their own")
-        fake.listed.append(part(4, "AXButton", "a\u{1}b", 0, 400))
-        fake.listed.append(part(5, "AXButton", "a", 0, 450, id: "b"))
+        // In the same place, so that only their names tell them apart.
+        fake.listed.append(part(4, "AXButton", "a\u{1}", 0, 400, id: "b"))
+        fake.listed.append(part(5, "AXButton", "a", 0, 400, id: "\u{1}b"))
         expect(Set(one.run("find button").lines.dropLast().map { $0.prefix(7) }).count == 5, "a name that runs into the identifier")
         fake.listed.removeLast(2)
         fake.listed[0].frame.origin.y = 500
@@ -236,6 +242,24 @@ enum PhoneTests {
             if usage == 42 { fake.listed[0].value = "SAME".lowercased() }
         }
         expect(last("type \(name) SAME", one) == "TEXT_DIFFERS", "a field that made something else of it, though another one holds the text")
+        fake.onKey = onKey
+
+        // A field that takes no other key, one that writes capitals, and one of numbers.
+        fake.did = []
+        fake.onKey = { _, _ in }
+        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "key 27"], "nothing is taken away where nothing arrived: \(fake.did)")
+        fake.onKey = { usage, shift in onKey(usage, shift); if usage == 27 { fake.listed[0].value = "AnnX" } }
+        expect(one.run("type \(name) Ann").ok && fake.listed[0].value == "Ann", "a capital of the trial key")
+        fake.onKey = { usage, shift in if usage != 27 { onKey(usage, shift) } }
+        expect(one.run("type \(name) 12.50").ok && fake.listed[0].value == "12.50", "a field of numbers")
+        fake.onKey = onKey
+        fake.became = "1/99"
+        fake.did = []
+        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == ["set "], "another element in its place: \(fake.did)")
+        fake.became = nil
+        fake.onKey = { usage, shift in if usage != 42 { onKey(usage, shift) } }
+        fake.did = []
+        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == ["set ", "key 27", "key 42"], "the trial key stayed: \(fake.did)")
         fake.onKey = onKey
 
         fake.listed[2].held = 3
