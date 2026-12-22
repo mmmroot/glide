@@ -11,7 +11,8 @@ def drawn(cells, over=None):
     """A picture of a board: bright blocks, dark ground, `over` for places that something else covers."""
     def pixel(at):
         row, column = int((at[1] - play.TOP) / play.CELL), int((at[0] - play.LEFT) / play.CELL)
-        return (over or {}).get((row, column), (75, 125, 250) if cells[row][column] else (10, 20, 60))
+        inside = 0 <= row < 20 and 0 <= column < 10
+        return (over or {}).get((row, column), (75, 125, 250) if inside and cells[row][column] else (10, 20, 60))
     return pixel
 
 
@@ -56,6 +57,11 @@ left, wanted = play.choose(tight, play.shape('T'), play.shape('Z'))
 taken = next(d for d in play.drops(tight, play.shape('T')) if d[1:3] == (left, wanted))
 assert list(play.drops(taken[3], play.shape('Z')))
 
+# If no drop leaves the next piece room, the piece is still dropped where it fits.
+narrow = [[int(mark == '#') for mark in line] for line in ['...#######'] * 2 + ['#.########'] * 18]
+assert not any(list(play.drops(d[3], play.shape('O'))) for d in play.drops(narrow, play.shape('O')))
+assert play.choose(narrow, play.shape('O'), play.shape('O'))[1] == play.shape('O')
+
 # No room at all stops the game instead of guessing.
 try:
     play.choose([[1] * 9 + [0] for _ in range(20)], play.shape('O'))
@@ -76,8 +82,25 @@ assert play.area((1200, 793), lambda at: (0, 0, 0)) is None
 assert play.scaled((907, 101, 684), (777, 629)) == (777, 629)
 assert play.scaled((1000, 0, 1368), (917, 151)) == (1020, 100)
 
-assert play.alike([1, 5, 9], [11, 15, 19]) > .99 > .5 > play.alike([1, 5, 9], [9, 5, 9])
-assert play.alike([5, 5, 5], [1, 2, 3]) == 0
+# Lines of up to five pixels do not end the game, six do; a picture too low to hold it has none.
+def lined(thick):
+    return lambda at: (10, 80, 250) if 300 <= at[0] < 900 and 176 <= at[1] < 176 + thick else page(at)
+
+
+assert play.area((1200, 793), lined(5)) == (600, 101, 679)
+assert play.area((1200, 793), lined(6))[1] == 182
+assert play.area((1200, 20), lambda at: page(at) if at[1] >= 0 else 1 / 0) is None
+
+writing = [20, 60, 200, 60, 20, 200]
+assert play.alike(writing, writing) > .99 and play.alike(writing, [n + 5 for n in writing]) > .99
+assert play.alike(writing, [200, 60, 20, 60, 200, 20]) < .5
+# The same writing under something dark or pale does not count, nor does a place of one colour.
+assert play.alike(writing, [n * .7 for n in writing]) == 0 and play.alike(writing, [n * .2 for n in writing]) == 0
+assert play.alike(writing, [n + 20 for n in writing]) == 0
+middle = sum(writing) / len(writing)
+assert play.alike(writing, [middle + (n - middle) * .5 for n in writing]) == 0
+assert play.alike(writing, [middle + (n - middle) * 1.5 for n in writing]) == 0
+assert play.alike(writing, [93] * 6) == 0 and play.alike([93] * 6, writing) == 0
 
 # Replies of Glide. Whatever is not OK stops the player, also while it reads the list of transactions.
 replies = []
@@ -91,6 +114,8 @@ replies[:] = [listed % 9, 'DONE 2 OK']
 assert not play.entries('h1') - before
 replies[:] = [listed.replace('15:06', '15:07') % 7, 'DONE 3 OK']
 assert play.entries('h1') - before
+replies[:] = [listed % 7, listed % 8, 'DONE 3 OK']  # The same entry a second time is a new one.
+assert sum((play.entries('h1') - before).values()) == 1
 for bad in ([], ['DONE 4 INCOMPLETE'], ['DONE 5 LEFT_SITE'], ['NO_SESSION']):
     replies[:] = bad
     try:
@@ -135,5 +160,39 @@ except play.Stop:
 game = Pretend('I', well, swap='O')
 game.move()
 assert 'Space' not in game.keys and game.pieces == 0
+
+
+
+class Picture:
+    def __init__(self, size, pixel):
+        self.size, self.getpixel = size, pixel
+
+
+class Seen(play.Game):
+    """A game whose pictures are given and whose writing is there or not."""
+    def __init__(self, picture, there=True, place=(907, 101, 684)):
+        self.given, self.there, self.place, self.size = picture, there, place, None
+
+    def picture(self):
+        return self.given
+
+    def shows(self, picture, names):
+        return self.there
+
+
+play.time = type('Clock', (), {'sleep': staticmethod(lambda seconds: None)})
+seen = Seen(Picture((1920, 793), drawn(falling))).look()
+assert play.normal(seen[0]) == play.shape('O') and seen[1] == board('#########.')
+# Without the free puzzle's header, or with a board that does not fit into the picture, nothing is read.
+for picture, there in ((Picture((1920, 793), drawn(falling)), False), (Picture((900, 793), drawn(falling)), True)):
+    try:
+        Seen(picture, there).look()
+        raise SystemExit('a board was read where there is none')
+    except play.Stop:
+        pass
+start = Seen(Picture((1200, 793), page))
+assert start.ready() and start.place == (600, 101, 679)
+assert not Seen(Picture((1200, 793), page), there=False).ready()
+assert not Seen(Picture((1200, 793), lambda at: (0, 0, 0))).ready()
 
 print('Twetris player passed')
