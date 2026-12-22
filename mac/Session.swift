@@ -627,12 +627,17 @@ final class Session {
         if proving { try check(handle, current) }
     }
 
-    // One exchange that runs page script before the input (scrolling, focusing). Whether or not it succeeds, the
-    // window check and the proof follow at once, before anything else is read or sent.
+    // One exchange that runs page script before the input (scrolling, focusing). The tab is proved as the last
+    // exchange before it, and whether or not it succeeds, the window check and the proof follow at once, before
+    // anything else is read or sent.
     private func scripted<T>(_ handle: Handle, _ exchange: () throws -> T) throws -> Result<T, Error> {
+        try settle(handle, proving: true)
         let result = Result { try exchange() }
         if case .failure(let error) = result, (error as? Outcome) == .identity { throw error }
-        // The check must not be lost because the exchange used up the command's time.
+        // The check must not be lost because the exchange used up the command's time; the rest of the command
+        // gets no extra time.
+        let limit = deadline
+        defer { deadline = limit }
         deadline = max(deadline, desk.now() + 2)
         try settle(handle, proving: true)
         return result
