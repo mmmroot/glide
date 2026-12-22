@@ -1262,6 +1262,17 @@ func textChecks() {
         begun = seat.clock
         seat.paused = { browser.fail = (0.05..<0.25).contains(seat.clock - begun) ? ["Accessibility.getFullAXTree"] : [] }
         expect(session.run("changes h1").last == "DONE 8 OK" && (0.45...0.65).contains(seat.clock - begun))
+        // One failed reading costs one pause.
+        browser.nodes = page([two])
+        begun = seat.clock
+        seat.paused = { browser.fail = (0.05..<0.15).contains(seat.clock - begun) ? ["Accessibility.getFullAXTree"] : [] }
+        expect(session.run("changes h1").last == "DONE 9 OK" && (0.35...0.45).contains(seat.clock - begun))
+        // A page that cannot be read any more until the time is over: what was seen last is told.
+        browser.nodes = page([one])
+        begun = seat.clock
+        seat.paused = { browser.fail = ["Accessibility.getFullAXTree"] }
+        expect(session.run("changes h1").suffix(2) == ["STILL_CHANGING", "DONE 10 OK"] && (5...5.2).contains(seat.clock - begun))
+        browser.fail = []
         seat.paused = nil
         // A text that ends in the word is a text.
         browser.nodes = page([one, two, ax("5", "StaticText", "It came focused")])

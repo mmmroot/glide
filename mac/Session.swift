@@ -876,7 +876,7 @@ final class Session {
                 now = next
                 let new = next.root != old.root || words(next) != words(old)
                 quiet = desk.now() - since >= 0.25 && !next.lines.isEmpty && (new || desk.now() - begun >= 2)
-            } catch Outcome.incomplete where !link.closed && desk.now() - begun < 5 {
+            } catch Outcome.incomplete where !link.closed && (now != nil || desk.now() - begun < 5) {
                 // A page that is just being loaded cannot be read for a moment. It is not quiet either.
                 since = desk.now()
                 if now == nil { desk.pause(0.1) }
