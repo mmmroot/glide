@@ -18,6 +18,8 @@ application that was in front, and report it with the next command. Run it only 
 With `picture` it first opens the fixture's canvas page, takes two pictures a second apart with a click and a key
 in between, and checks that each is a PNG file only this user can read, that a filled one-time-code, password or card field
 refuses the picture, and, at the end, that the session removed its pictures. It never opens or prints a picture.
+It also clicks at points of a picture (`point`): on a canvas, where the page must list the click at the expected
+place, also when scrolled; and on two frames and a new-tab link, which must be refused without a click arriving.
 """
 import atexit, os, re, stat, statistics, subprocess, sys, time
 
@@ -93,12 +95,52 @@ def control(lines, name):
     sys.exit(f'not listed: {name}')
 
 
+def listed(lines, form):
+    for text in lines:
+        found = re.fullmatch(r'text "' + form + '"', text)
+        if found:
+            return found.groups()
+    sys.exit(f'not listed: {form}')
+
+
+def points(tab):
+    """Clicks at points of a picture of the canvas page; answers a line of evidence."""
+    def shot():
+        size = re.match(r'PICTURE (\d+) (\d+) ', must(f'picture {tab}')[0][0])
+        wide, high = map(int, listed(must(f'observe {tab}')[0], r'page (\d+)x(\d+)'))
+        if wide < 880 or high < 520:
+            sys.exit('point: the Chrome window is too small for the canvas page')
+        scale = int(size.group(1)) / wide
+        return lambda x, y: f'point {tab} {int(x * scale)} {int(y * scale)}'
+    at, took = shot(), []
+    for number, (x, y) in enumerate([(120, 460), (20, 400), (219, 519)], 1):
+        took.append(must(at(x, y))[1])
+        if listed(must(f'observe {tab}')[0], r'pad (\d+) at (\d+),(\d+)') != (str(number), str(x - 20), str(y - 400)):
+            sys.exit(f'point: click {number} did not arrive where the picture shows it')
+    for x, want in ((340, 'IN_FRAME'), (560, 'IN_FRAME'), (780, 'OPENS_TAB')):
+        answer = run(at(x, 460))[0]
+        if answer[-1].split(' ')[-1] != want:
+            sys.exit(f'point at {x}: {answer[-1]} (wanted {want})')
+    must(f'key {tab} PageDown')
+    time.sleep(1)
+    answer = run(at(120, 460))[0]
+    if answer[-1].split(' ')[-1] != 'STALE':
+        sys.exit(f'point after scrolling: {answer[-1]}')
+    at = shot()
+    took.append(must(at(120, 460))[1])
+    lines = must(f'observe {tab}')[0]
+    x, y, down = listed(lines, r'last (\d+),(\d+) scrolled (\d+)')
+    if (x, y) != ('120', '460') or int(down) < 100 or listed(lines, r'framed (\d+)') != ('0',):
+        sys.exit(f'point on the scrolled page: {x},{y} scrolled {down}')
+    return f'points: 4 of 4 arrived where the picture shows them (ms {[round(ms) for ms in took]}), one scrolled by {down}; frames, new-tab link and an outdated picture refused'
+
+
 first = session.stdout.readline().strip()
 if first != 'READY':
     sys.exit('session: ' + first)
 time.sleep(1)  # whoever answered Chrome's window may be handing focus back
 before = front()
-pictures, pictured = [], ''
+pictures, pictured, pointed = [], '', ''
 if 'picture' in modes:
     canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
     for _ in range(40):
@@ -123,6 +165,8 @@ if 'picture' in modes:
             must(f'click {canvas} {control(listing, "Add one")}')
             must(f'key {canvas} ArrowLeft')
             time.sleep(1)
+    pointed = points(canvas)
+    # (Two more pictures were taken there; the session keeps eight, and this list only the two checked above.)
     must(f'click {canvas} {control(listing, "Fill code")}')
     refused = run(f'picture {canvas}')[0]
     if refused[-1].split(' ')[-1] != 'PROTECTED_FIELD':
@@ -192,5 +236,6 @@ print('median ms:', {kind: round(statistics.median(values), 1) for kind, values 
 print('commands answered: 21 of 21; frontmost application changed during', changed, 'of 20 steps;', counted)
 if pictured:
     print(pictured)
+    print(pointed)
 if verdict:
     print(verdict)
