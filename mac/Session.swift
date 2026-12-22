@@ -416,17 +416,20 @@ final class Session {
         over = true
     }
 
-    func shutdown() {
+    // Releases every tab. A closed connection ends it at once: nothing more is sent and the caller hears of it.
+    func shutdown() throws {
         deadline = desk.now() + 5
+        defer {
+            link.leaving = nil
+            abandon()
+        }
         for handle in handles.values {
             link.leaving = handle.owned ? handle.channel : nil
-            _ = handle.owned ? try? link.call(.shut, ["targetId": handle.target], until: deadline)
-                             : try? link.call(.detach, ["sessionId": handle.channel], until: deadline)
+            do {
+                _ = handle.owned ? try link.call(.shut, ["targetId": handle.target], until: deadline)
+                                 : try link.call(.detach, ["sessionId": handle.channel], until: deadline)
+            } catch Outcome.identity { throw Outcome.identity } catch {}
         }
-        link.leaving = nil
-        handles = [:]
-        watched = [:]
-        over = true
     }
 
     private func step(_ line: String) throws -> [String] {
@@ -436,7 +439,7 @@ final class Session {
         let fields = line.components(separatedBy: " ")
         switch (fields[0], fields.count) {
         case ("quit", 1):
-            shutdown()
+            try shutdown()
             return []
         case ("hold", 2):
             let origin = try sessionAddress(fields[1], debugPort: debugPort)
@@ -516,7 +519,12 @@ final class Session {
         var note = "FOCUS NOT_ATTRIBUTED"
         if !mine.isEmpty {
             let limit = desk.now() + 2
-            for tab in mine { _ = try? link.call(.shut, ["targetId": tab.id], until: limit) }
+            for tab in mine {
+                do { _ = try link.call(.shut, ["targetId": tab.id], until: limit) } catch Outcome.identity {
+                    abandon()
+                    throw Outcome.identity
+                } catch {}
+            }
             // Chrome comes to the front a moment after the new tab exists, and closing the tab does not stop it.
             // Only this rare, session-ending path waits: for Chrome in front, at most 0.5 s.
             if let before, before != chrome.pid {
@@ -533,8 +541,8 @@ final class Session {
                 note = desk.activate(before) ? "FOCUS RESTORED" : "FOCUS NOT_RESTORED"
             }
         }
-        shutdown()
         link.notes.append(note)
+        try shutdown()
         throw Outcome.focusTaken
     }
 
