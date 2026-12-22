@@ -826,16 +826,21 @@ final class Session {
         let frames = try prove(handle).filter { handle.tab == nil && $0.parent == handle.target }
             .compactMap { Origin($0.url)?.address }.sorted().prefix(20).map { Line(text: "frame \(quoted($0))") }
         let nodes = try tree(handle)
-        return Reading(root: root(nodes), lines: frames + (try outline(nodes) { protected(try self.describe($0, handle).attributes) }))
+        // A field that is gone by now is a page in motion, not a wrong number of the operator.
+        do { return Reading(root: root(nodes), lines: frames + (try outline(nodes) { protected(try self.describe($0, handle).attributes) })) }
+        catch Outcome.stale { throw Outcome.incomplete }
     }
 
     // Keeps a reading as the latest one and answers its lines with their numbers. A control keeps its number while the
     // document, the node, its role and its name are the same; a number that is gone is not given to another control.
     private func remember(_ reading: Reading, of id: Int) -> [String] {
         guard var handle = handles[id] else { return [] }
-        if reading.root == nil || reading.root != handle.reading?.root || handle.elements.count > 100_000 {
-            handle.elements = [:]
-            handle.numbers = [:]
+        let same = reading.root != nil && reading.root == handle.reading?.root
+        if !same || handle.elements.count > 100_000 {
+            // What is still on the page keeps its number.
+            let present = same ? Set(reading.lines.compactMap(\.element)) : []
+            handle.elements = handle.elements.filter { present.contains($0.value) }
+            handle.numbers = handle.numbers.filter { present.contains($0.key) }
         }
         for case let element? in reading.lines.map(\.element) where handle.numbers[element] == nil {
             handle.issued += 1

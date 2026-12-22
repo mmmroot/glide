@@ -1102,11 +1102,20 @@ func textChecks() {
             browser.nodes = page((2..<19_002).map { ax(String($0), "button", "R\(round)", backend: $0) })
             expect(session.run("observe h1").first == "[\(round * 19_000 + 2)] button \"R\(round)\"")
         }
+        // What went is told with its old number, what is still there keeps its own, and the rest is forgotten.
+        expect(session.run("changes h1") == ["NO_CHANGES", "DONE 9 OK"] && session.run("observe h1").first == "[95002] button \"R5\"")
         browser.nodes = page([one])
-        // (The table was emptied on the way, so the first control has a new number. What went is told with its old one.)
-        let last = session.run("changes h1")
-        expect(last[0] == "- [95002] button \"R5\"" && session.run("observe h1").first == "[114002] button \"One\"")
-        expect(session.run("click h1 1") == ["DONE 11 STALE"])
+        expect(session.run("changes h1")[0] == "- [95002] button \"R5\"" && session.run("observe h1").first == "[114002] button \"One\"")
+        expect(session.run("click h1 1") == ["DONE 13 STALE"] && session.run("click h1 95002") == ["DONE 14 STALE"])
+        browser.nodes = page((2..<19_002).map { ax(String($0), "button", "R4", backend: $0) })
+        expect(session.run("observe h1").first == "[114003] button \"R4\"")
+        for round in 10..<14 {
+            browser.nodes = page((2..<19_002).map { ax(String($0), "button", "R\(round)", backend: $0) })
+            _ = session.run("observe h1")
+        }
+        // Also when the very look that tells it is the one that forgets.
+        browser.nodes = page([one])
+        expect(session.run("changes h1")[0] == "- [190003] button \"R13\"")
     }
 
     // The whole page is read, and told in parts.
@@ -1212,12 +1221,19 @@ func textChecks() {
         browser.fail = ["Accessibility.getFullAXTree"]
         seat.paused = { step += 1; if step == 3 { browser.fail = []; browser.nodes = page([two], root: 60) } }
         expect(session.run("changes h1") == ["- [5] button \"One\"", "+ [6] button \"Two\"", "DONE 11 OK"])
+        // So can the question about one field, when the field is replaced meanwhile.
+        browser.nodes = page([ax("9", "textbox", "F", backend: 8, value: "v")], root: 60)
+        browser.fail = ["DOM.describeNode"]
+        expect(session.run("observe h1") == ["DONE 12 INCOMPLETE"])
+        step = 0
+        seat.paused = { step += 1; if step == 2 { browser.fail = [] } }
+        expect(session.run("changes h1") == ["- [6] button \"Two\"", "+ [7] textbox \"F\" value=\"v\"", "DONE 13 OK"])
         browser.fail = ["Accessibility.getFullAXTree"]
         seat.paused = nil
         start = seat.clock
-        expect(session.run("changes h1") == ["DONE 12 INCOMPLETE"] && (5...5.2).contains(seat.clock - start) && !session.over)
+        expect(session.run("changes h1") == ["DONE 14 INCOMPLETE"] && (5...5.2).contains(seat.clock - start) && !session.over)
         browser.fail = []
-        expect(session.run("changes h1 1") == ["DONE 13 INVALID_REQUEST"] && session.run("changes h2") == ["DONE 14 INVALID_REQUEST"])
+        expect(session.run("changes h1 1") == ["DONE 15 INVALID_REQUEST"] && session.run("changes h2") == ["DONE 16 INVALID_REQUEST"])
         expect(browser.count("Input.") == 0 && browser.count("Runtime.") == 0)
     }
     // Every reading has its own proof: nothing is read of another site, also when the tab leaves between two readings.
