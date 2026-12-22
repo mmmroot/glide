@@ -163,7 +163,8 @@ def frames(tab):
         if wide < 1220 or high < 620:
             sys.exit('frame: the Chrome window is too small for the canvas page')
         scale = int(size.group(1)) / wide
-        return lambda x, y: f'point {inner} {int((900 + x) * scale)} {int((400 + y) * scale)}'
+        down = int(listed(must(f'observe {tab}')[0], r'rolled (\d+)')[0])
+        return lambda x, y: f'point {inner} {int((900 + x) * scale)} {int((400 + y - down) * scale)}'
 
     if must(f'observe {tab}')[0].count(f'frame "{site}"') != 1:
         sys.exit('frame: the page does not list its frame')
@@ -180,6 +181,19 @@ def frames(tab):
     sent(f'click {inner} {control(listing, "Low")}', r'click low at \d+,\d+ scrolled [1-9]\d*')
     refuse(at(60, 120), 'STALE')
     refuse(f'click {inner} {control(listing, "Board password")}', 'OBSCURED')  # scrolled back into view, under the cover
+    # The same with the page around the frame scrolled a little. (Keys go where the focus is: first back to the page.)
+    must(f'click {tab} {control(must(f"observe {tab}")[0], "Add one")}')
+    for _ in range(3):
+        must(f'key {tab} ArrowDown')
+    time.sleep(1)
+    if listed(must(f'observe {tab}')[0], r'rolled (\d+)') == ('0',):
+        sys.exit('frame: the page did not scroll')
+    sent(f'click {inner} {control(listing, "Go")}', r'click go at \d+,\d+ scrolled \d+')
+    at = shot()
+    sent(at(60, 120), r'click field at 60,120 scrolled \d+')
+    refuse(at(200, 120), 'OBSCURED')
+    must(f'key {tab} Home')
+    time.sleep(1)
     must(f'click {inner} {control(listing, "Fill board")}')
     refuse(f'picture {tab}', 'PROTECTED_FIELD')
     must(f'close {inner}')

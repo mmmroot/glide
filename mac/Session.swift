@@ -981,8 +981,9 @@ final class Session {
         // It must also belong to the chosen element, not to something drawn over it.
         let (spot, x, y) = try spot(centre.0, centre.1, sight)
         let within = try describe(element.backend, handle, deep: true)
-        guard let top = (try? link.call(.hit, spot, on: handle.channel, until: deadline))?["backendNodeId"] as? Int,
-              within.inside.contains(top) else { throw Outcome.obscured }
+        // (The numbers of another document's nodes may be the same, so it must be this document that is hit.)
+        guard let hit = try? link.call(.hit, spot, on: handle.channel, until: deadline), hit["frameId"] as? String == handle.target,
+              let top = hit["backendNodeId"] as? Int, within.inside.contains(top) else { throw Outcome.obscured }
         guard !within.opens.contains(top) else { throw Outcome.opensTab }
         try uncovered(handle, sight, x, y)
         return try strike(handle, x, y)
