@@ -2722,10 +2722,19 @@ func scriptChecks() {
     expect(shown(["value": boxed(100, 1)]) == ["VALUE " + String(repeating: "[", count: 100) + "1" + String(repeating: "]", count: 100)])
     expect(shown(["value": boxed(101, 1)]) == ["VALUE " + String(repeating: "[", count: 100) + "\"protected\"" + String(repeating: "]", count: 100)])
     expect(shown(["value": (0..<101).reduce(1 as Any) { value, _ in ["a": value] }])?[0].contains("{\"a\":\"protected\"}") == true)
-    let layers = (0..<4).reduce("1") { text, _ in
-        String(decoding: try! JSONSerialization.data(withJSONObject: boxed(60, text)), as: UTF8.self)
+    let layers = (0..<3).reduce("1") { text, _ in
+        String(decoding: try! JSONSerialization.data(withJSONObject: boxed(40, text)), as: UTF8.self)
     }
     expect(shown(["value": layers])?[0].contains("protected") == true)
+    func text(_ levels: Int, _ inside: String) -> String {
+        String(repeating: "[", count: levels) + inside + String(repeating: "]", count: levels)
+    }
+    for deep in [100, 600, 200_000] { expect(shown(["value": text(deep, "{\"password\":\"hunter2\"}")]) == ["VALUE \"protected\""]) }
+    expect(shown(["value": text(99, "{\"password\":\"hunter2\"}")])?[0].contains("{\\\"password\\\":\\\"protected\\\"}") == true)
+    expect(shown(["value": [text(100, "1")]]) == ["VALUE [\"protected\"]"] && shown(["value": [text(99, "1")]]) == ["VALUE [\"\(text(99, "1"))\"]"])
+    // Brackets inside quoted text, also after an escaped quote, and side by side do not count.
+    let flat = "[\"\\\"" + String(repeating: "[", count: 200) + "\"" + String(repeating: ",[]", count: 200) + "]"
+    expect(withoutSecrets(flat) as? String == flat)
     expect(long((4 << 20) - 1) == nil && long((4 << 20) - 2)?.last == "TRUNCATED")
 
     // What its own name, or its shape, says is a secret.

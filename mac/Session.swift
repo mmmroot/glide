@@ -408,6 +408,18 @@ func withoutTokens(_ text: String) -> String {
     }
 }
 
+// How many lists and objects a JSON text opens in each other. Asked before the text is parsed: the system's parser either
+// gives up on very deep text, and nothing in it would be looked at, or calls itself as deep as the page likes.
+private func levels(_ text: String) -> Int {
+    var open = 0, most = 0, quoted = false, escaped = false
+    for byte in text.utf8 {
+        if escaped { escaped = false } else if quoted, byte == 92 { escaped = true } else if byte == 34 { quoted.toggle() }
+        else if !quoted, byte == 91 || byte == 123 { open += 1; most = max(most, open) }
+        else if !quoted, byte == 93 || byte == 125 { open -= 1 }
+    }
+    return most
+}
+
 // A value from a page without what its own names say is a secret, also inside text that is itself JSON. `nesting` counts
 // lists and objects in each other, through such text too: a page must not decide how deep this calls itself.
 func withoutSecrets(_ value: Any, named name: String = "", secret: Bool = false, depth: Int = 0, nesting: Int = 0) -> Any {
@@ -427,11 +439,13 @@ func withoutSecrets(_ value: Any, named name: String = "", secret: Bool = false,
     let token = ["token", "cookie", "sessionid", "sessionkey", "authorization", "apikey", "privatekey", "csrf", "xsrf", "jwt", "bearer"]
         .contains(where: key.contains)
     if !text.isEmpty, secret || token && text.count >= 16 { return "protected" }
-    if let first = text.first(where: { !$0.isWhitespace }), "{[".contains(first),
-       let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
-        guard depth < 4 else { return "protected" }
-        let clean = withoutSecrets(inner, depth: depth + 1, nesting: nesting)
-        if !(clean as AnyObject).isEqual(inner) { return json(clean).map { String(decoding: $0, as: UTF8.self) } ?? "protected" }
+    if let first = text.first(where: { !$0.isWhitespace }), "{[".contains(first) {
+        guard nesting + levels(text) <= 100 else { return "protected" }
+        if let inner = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+            guard depth < 4 else { return "protected" }
+            let clean = withoutSecrets(inner, depth: depth + 1, nesting: nesting)
+            if !(clean as AnyObject).isEqual(inner) { return json(clean).map { String(decoding: $0, as: UTF8.self) } ?? "protected" }
+        }
     }
     return withoutTokens(text)
 }
