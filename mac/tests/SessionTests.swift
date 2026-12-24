@@ -88,6 +88,16 @@ final class Browser: Wire {
         case "DOM.getFrameOwner": if let owner { result["backendNodeId"] = owner }
         case "DOM.getBoxModel": if let box { result["model"] = ["content": box] }
         case "Accessibility.getFullAXTree": result["nodes"] = page.nodes
+        case "Accessibility.getPartialAXTree":
+            // The node itself and everything above it, whatever the order.
+            var next = page.nodes.first { $0["backendDOMNodeId"] as? Int == params["backendNodeId"] as? Int && $0["ignored"] as? Bool != true }
+                ?? page.nodes.first { $0["backendDOMNodeId"] as? Int == params["backendNodeId"] as? Int }, found = [Fields]()
+            guard next != nil else { push(["id": id, "error": ["message": "x"]]); return }
+            while let node = next, found.count < 400 {
+                found.append(node)
+                next = (node["parentId"] as? String).flatMap { parent in page.nodes.first { $0["nodeId"] as? String == parent } }
+            }
+            result["nodes"] = found
         case "Page.captureScreenshot": if let shot { result["data"] = shot }
         case "Runtime.evaluate": result = page.answer
         case "DOM.describeNode":
@@ -220,7 +230,7 @@ func pictured() -> (Browser, Seat, Session) {
 func sessionChecks() throws {
     // The protocol surface is a closed list.
     expect(Method.allCases.map(\.rawValue).sorted() == [
-        "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.focus", "DOM.getBoxModel", "DOM.getContentQuads",
+        "Accessibility.getFullAXTree", "Accessibility.getPartialAXTree", "DOM.describeNode", "DOM.focus", "DOM.getBoxModel", "DOM.getContentQuads",
         "DOM.getFrameOwner", "DOM.getNodeForLocation", "DOM.resolveNode",
         "DOM.scrollIntoViewIfNeeded", "DOM.setFileInputFiles", "Emulation.setFocusEmulationEnabled", "Input.dispatchDragEvent",
         "Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText", "Input.setInterceptDrags", "Page.captureScreenshot", "Page.enable", "Page.getLayoutMetrics", "Page.handleJavaScriptDialog",
@@ -544,12 +554,12 @@ func sessionChecks() throws {
         let (browser, seat, session) = held()
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
-        expect(browser.names(from: start) == [
-            "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getFullAXTree",
-            "DOM.describeNode", "DOM.describeNode", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
-            "DOM.getNodeForLocation", "Target.getTargets", "Input.dispatchMouseEvent", "Target.getTargets", "Page.getLayoutMetrics",
-            "DOM.getNodeForLocation", "DOM.describeNode", "DOM.describeNode", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+        // Everything is checked before the pointer comes, and all of it again once it is there.
+        let above = ["DOM.describeNode", "DOM.describeNode"]
+        let checks = above + ["DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode", "DOM.getNodeForLocation"]
+        expect(browser.names(from: start) == ["Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getPartialAXTree"]
+            + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Target.getTargets", "Accessibility.getPartialAXTree"]
+            + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
         // The reply does not wait for a window: no time passes.
         expect(seat.clock == 0)
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
@@ -557,7 +567,7 @@ func sessionChecks() throws {
         expect(mouse.allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 && $0.session == "s-T1" })
         expect(mouse.map { $0.params["clickCount"] as? Int } == [0, 1, 1])
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 20)
-        let deep = browser.sent.filter { $0.method == "DOM.describeNode" }.dropLast(2).last!.params
+        let deep = browser.last("DOM.describeNode")!
         expect(deep["depth"] as? Int == -1 && deep["pierce"] as? Bool == true)
         expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 6)
         expect(seat.activated.isEmpty && !session.over)
@@ -717,10 +727,10 @@ func sessionChecks() throws {
         var loose = ax("c1", "generic", parent: nil, ignored: true)
         if trick == "numeric" { loose["parentId"] = 1 }
         browser.nodes.append(loose)
-        expect(session.run("click h1 1") == ["DONE 3 OPENS_TAB"] && browser.count("Input.") == 0)
+        expect(session.run("click h1 1") == ["DONE 3 STALE"] && browser.count("Input.") == 0)
     }
     // The walk up the page must reach the top: a very deep or broken chain refuses.
-    for (depth, broken, outcome) in [(200, false, "OK"), (300, false, "OPENS_TAB"), (3, true, "OPENS_TAB")] {
+    for (depth, broken, outcome) in [(200, false, "OK"), (300, false, "OPENS_TAB"), (3, true, "STALE")] {
         let (browser, _, session) = held()
         browser.nodes[1] = ax("2", "button", "Add one", backend: 7, parent: "c1", children: ["20"])
         browser.nodes += (1...depth).map { ax("c\($0)", "generic", parent: $0 == depth ? (broken ? "nowhere" : "1") : "c\($0 + 1)", ignored: true) }
@@ -749,7 +759,7 @@ func sessionChecks() throws {
         let start = browser.sent.count
         expect(session.run("type h1 2 hello  wide world") == ["TYPED", "DONE 3 OK"])
         expect(Array(browser.names(from: start).prefix(12)) == [
-            "Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets", "DOM.focus", "Target.getTargets",
+            "Target.getTargets", "Accessibility.getPartialAXTree", "DOM.describeNode", "Target.getTargets", "DOM.focus", "Target.getTargets",
             "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets",
             "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.insertText"])
         expect(browser.last("Input.insertText")?["text"] as? String == "hello  wide world")
@@ -1101,7 +1111,7 @@ func gestureChecks() throws {
     do {
         let (browser, seat, session) = form(), start = browser.sent.count
         expect(session.run("click h1 3") == ["CHOSEN", "DONE 3 OK"])
-        expect(browser.names(from: start) == ["Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "DOM.describeNode",
+        expect(browser.names(from: start) == ["Target.getTargets", "Accessibility.getPartialAXTree", "DOM.describeNode", "DOM.describeNode",
                                               "DOM.resolveNode", "Target.getTargets", "Runtime.callFunctionOn", "Target.getTargets"])
         expect(browser.last("DOM.resolveNode")?["backendNodeId"] as? Int == 22)
         let call = browser.last("Runtime.callFunctionOn")!
@@ -1322,7 +1332,7 @@ func gestureChecks() throws {
     do {
         let (browser, _, session) = form(), start = browser.sent.count
         expect(session.run("upload h1 5 \(home)/Papers/a b  c.txt") == ["UPLOADED", "DONE 3 OK"])
-        expect(browser.names(from: start) == ["Target.getTargets", "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets",
+        expect(browser.names(from: start) == ["Target.getTargets", "Accessibility.getPartialAXTree", "DOM.describeNode", "Target.getTargets",
                                               "DOM.setFileInputFiles", "Target.getTargets"])
         expect(given(browser) == [[paper]] && browser.last("DOM.setFileInputFiles")?["backendNodeId"] as? Int == 40 && session.watchEnd == 0.4)
         // Neither a file that may not go nor a wrong number reaches the page.
@@ -1413,25 +1423,30 @@ func gestureChecks() throws {
                 page.hitAt = { _, y in y > 390 ? 60 : Double(y) == top + 10 ? 50 : 999 }
             }
             let reply = session.run(command), presses = mouse(browser).filter { $0["type"] as? String == "mousePressed" }
-            if times == 99 || command.hasPrefix("drag") {
+            if case_ == "scrolls" {
+                // What stays in its place while the page scrolls under it is still there.
+                expect(presses.count == 1 && presses[0]["y"] as? Int == 310 && ["CLICKED", "DONE 3 NO_FILE_FIELD", "DRAGGED"].contains(reply[0]))
+            } else if times == 99 || command.hasPrefix("drag") {
                 expect(reply == ["DONE 3 OBSCURED"] && presses.isEmpty && !mouse(browser).contains { $0["type"] as? String == "mouseReleased" })
                 expect(switches(browser) == (command.hasPrefix("drag") ? [true, false] : []))
             } else {
                 expect(reply == (command.hasPrefix("click") ? ["CLICKED", "DONE 3 OK"] : ["DONE 3 NO_FILE_FIELD"]))
-                expect(presses.map { $0["y"] as? Int } == [case_ == "moves" ? 330 : 310])
+                expect(presses.map { $0["y"] as? Int } == [330])
             }
         }
     }
 
     // And what the pointer made of the control or the page counts, not what they were before it came: whether the control
     // moved as well or stayed where it was. (A new name alone is no reason to refuse: "Following" turns into "Unfollow".)
-    for (change, outcome) in [("wrapped", "OPENS_TAB"), ("menu", "CHOOSE_OPTION"), ("renamed", "STALE"), ("reloaded", "STALE"), ("left", "LEFT_SITE"),
+    for (change, outcome) in [("wrapped", "OPENS_TAB"), ("put into", "OPENS_TAB"), ("filled", "OPENS_TAB"), ("menu", "CHOOSE_OPTION"), ("inner menu", "CHOOSE_OPTION"), ("renamed", "STALE"), ("reloaded", "STALE"), ("left", "LEFT_SITE"),
                               ("window", "FOCUS_TAKEN"), ("asked", "NO_FILE_FIELD")] {
         for (command, moves) in [("click h1 6", false), ("upload h1 6 \(paper)", false), ("drag h1 6 7", false),
                                  ("click h1 6", true), ("upload h1 6 \(paper)", true), ("drag h1 6 7", true)] {
-            // (Without a move the document is not read again: nothing of it is where it was, so nothing is hit.)
-            if change == "reloaded" && !moves || change == "asked" && moves { continue }
+            if change == "asked" && moves { continue }
             let (browser, _, session) = form()
+            browser.dom[50] = element("DIV", 50, [], children: [element("SPAN", 51)])
+            let inner = change == "filled" || change == "inner menu"
+            browser.hitAt = { _, y in y > 390 ? 60 : inner ? 51 : 50 }
             var first = true
             browser.hooks["Input.dispatchMouseEvent"] = { page, _ in
                 guard first else { return }
@@ -1441,13 +1456,20 @@ func gestureChecks() throws {
                 case "window": popup(page)
                 case "asked": page.events["Input.dispatchMouseEvent"] = [chooser(), intercepted()]
                 case "wrapped": page.dom[1] = element("FORM", 1, ["target", "_blank"])
+                case "put into":
+                    // The same element, now inside a new form that opens a tab.
+                    page.nodes.append(ax("12", "form", "", backend: 70, children: ["10"]))
+                    page.nodes[8]["parentId"] = "12"
+                    page.dom[70] = element("FORM", 70, ["target", "_blank"])
+                case "filled": page.dom[50] = element("DIV", 50, [], children: [element("A", 51, ["target", "_blank"])])
                 case "menu": page.dom[50] = element("SELECT", 50)
+                case "inner menu": page.dom[50] = element("DIV", 50, [], children: [element("SELECT", 51)])
                 case "renamed": page.nodes[8]["name"] = ["value": "Unfollow"]
                 default: page.nodes[0]["backendDOMNodeId"] = 2; page.dom[2] = element("#document", 2)
                 }
                 guard moves else { return }
                 page.boxes[50] = box(10, 320)
-                page.hitAt = { _, y in y == 330 ? 50 : y > 390 ? 60 : 999 }
+                page.hitAt = { _, y in y == 330 ? inner ? 51 : 50 : y > 390 ? 60 : 999 }
             }
             let reply = session.run(command), presses = mouse(browser).filter { $0["type"] as? String != "mouseMoved" || $0["buttons"] != nil }
             let kind = String(command.prefix { $0 != " " })
@@ -1458,13 +1480,43 @@ func gestureChecks() throws {
                 expect(browser.count("Input.dispatchDrag") == 0)
             } else {
                 // A drag is not aimed again.
-                let early = ["left", "window"].contains(change)
-                expect(reply.last == "DONE 3 \(kind == "drag" && moves && !early ? "OBSCURED" : outcome)" && presses.isEmpty && session.over == (change == "window"))
+                expect(reply.last == "DONE 3 \(kind == "drag" && change == "renamed" ? "OBSCURED" : outcome)" && presses.isEmpty && session.over == (change == "window"))
             }
             // A page of another site is not even looked at.
-            if change == "left" { expect(browser.names().suffix(kind == "drag" ? 3 : 2).allSatisfy { ["Target.getTargets", "Input.setInterceptDrags"].contains($0) }) }
+            if change == "left" { expect(Array(browser.names().suffix(kind == "drag" ? 3 : 2).prefix(2)) == ["Input.dispatchMouseEvent", "Target.getTargets"]) }
             expect(given(browser).isEmpty && browser.created == 0)
         }
+    }
+    // A control that Chrome no longer knows, or that is in another document than the one that was listed.
+    for change in ["gone", "elsewhere"] {
+        for command in ["click h1 6", "upload h1 6 \(paper)", "drag h1 6 7", "type h1 6 text"] {
+            let (browser, _, session) = form()
+            if change == "gone" { browser.fail = ["Accessibility.getPartialAXTree"] } else { browser.nodes[0]["backendDOMNodeId"] = 2; browser.dom[2] = element("#document", 2) }
+            if change == "elsewhere" && command.hasPrefix("type") { continue }
+            expect(session.run(command) == ["DONE 3 STALE"] && browser.count("Input.dispatch") == 0 && given(browser).isEmpty)
+        }
+    }
+    // Where a drag ends counts as much as where it begins.
+    do {
+        let (browser, _, session) = form()
+        browser.hooks["Input.dispatchMouseEvent"] = { page, _ in page.dom[60] = element("A", 60, ["target", "_blank"]) }
+        expect(session.run("drag h1 6 7") == ["DONE 3 OPENS_TAB"] && mouse(browser).count == 1 && switches(browser) == [true, false])
+    }
+    // An address that goes away after the last check means a new page: nothing waits for that one to press or type blindly.
+    for (command, method, times, inputs) in [("click h1 6", "DOM.getNodeForLocation", 2, 1), ("drag h1 6 7", "DOM.getNodeForLocation", 4, 1),
+                                             ("point h1 10 10", "DOM.getNodeForLocation", 2, 1), ("type h1 2 text", "DOM.describeNode", 2, 0)] {
+        let (browser, seat, session) = command.hasPrefix("point") ? pictured() : command.hasPrefix("type") ? held() : form()
+        if command.hasPrefix("point") { expect(session.run("picture h1").last?.hasSuffix(" OK") == true) }
+        var count = 0
+        let url = browser.pages["T1"]!.url
+        browser.hooks[method] = { page, _ in
+            count += 1
+            if count == times { page.pages["T1"]!.url = "" }
+        }
+        seat.paused = { browser.pages["T1"]!.url = url }
+        let start = browser.count("Input.dispatch") + browser.count("Input.insert")
+        expect(session.run(command).last?.hasSuffix(" INCOMPLETE") == true && count == times)
+        expect(browser.count("Input.dispatch") + browser.count("Input.insert") - start == inputs && seat.clock == 0)
     }
     // While a page changes to the next, Chrome tells no address for a moment: it is asked again, and nothing is sent until
     // the site is known. An address that stays away is no proof.
@@ -1477,7 +1529,7 @@ func gestureChecks() throws {
         expect(browser.count("Input.") == (outcome == "OK" ? 2 : 0) && browser.names(from: start).first == "Target.getTargets")
         expect(outcome == "INCOMPLETE" ? (1...1.03).contains(seat.clock) : (0.3...0.33).contains(seat.clock))
     }
-    // A point of a picture is not aimed again, and a frame that the page moved or covered is.
+    // A point of a picture is not aimed again, and a control in a frame that something covered for a moment is.
     for change in ["scrolled", "other", "covered"] {
         for (command, retries) in [("point h1 10 10", false), ("point h2 110 60", false), ("click h2 1", true)] where change != "covered" || command.contains("h2") {
             let (browser, inner, _, session) = framed()
@@ -1488,11 +1540,11 @@ func gestureChecks() throws {
                 first = false
                 switch change {
                 case "scrolled": page.scroll += 5
-                case "other": page.hitAt = { x, y in page.hitAt = hit; return 9999 }
+                case "other": page.hitAt = { x, y in page.hitAt = hit; return 1 }
                 default: let under = browser.hitAt; browser.hitAt = { x, y in browser.hitAt = under; return 9999 }
                 }
             }
-            expect(session.run(command) == (retries ? ["CLICKED", "DONE 6 OK"] : ["DONE 6 STALE"]))
+            expect(session.run(command) == (retries ? ["CLICKED", "DONE 6 OK"] : ["DONE 6 \(change == "covered" ? "OBSCURED" : "STALE")"]))
             expect(mouse(browser).filter { $0["type"] as? String != "mouseMoved" }.count == (retries ? 2 : 0))
         }
     }
@@ -1527,6 +1579,10 @@ func gestureChecks() throws {
         // Also when there is no time left for one more look: a failed look is never told as "not there".
         browser.hooks["Accessibility.getFullAXTree"] = { _, _ in seat.clock += 24.7 }
         expect(session.run("wait h1 card") == ["DONE 4 INCOMPLETE"])
+        // An address that stays away is told the same way, not as "not there".
+        (browser.fail, browser.hooks) = ([], [:])
+        browser.pages["T1"]!.url = ""
+        expect(session.run("wait h1 card") == ["DONE 5 INCOMPLETE"])
     }
 }
 
@@ -2442,11 +2498,9 @@ func pointChecks() {
         expect(session.run("picture h1").last == "DONE 4 OK")
         let start = browser.sent.count
         expect(session.run("point h1 30 20") == ["CLICKED", "DONE 5 OK"])
-        expect(browser.names(from: start) == [
-            "Target.getTargets", "Page.getLayoutMetrics", "Accessibility.getFullAXTree", "DOM.getNodeForLocation",
-            "DOM.describeNode", "DOM.describeNode", "DOM.describeNode", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Target.getTargets", "Page.getLayoutMetrics", "DOM.getNodeForLocation", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+        let checks = ["Page.getLayoutMetrics", "DOM.getNodeForLocation", "Accessibility.getPartialAXTree", "DOM.describeNode", "DOM.describeNode", "DOM.describeNode"]
+        expect(browser.names(from: start) == ["Target.getTargets"] + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Target.getTargets"]
+            + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
         expect(browser.sent.filter { $0.method == "DOM.describeNode" }.suffix(3).map { $0.params["backendNodeId"] as? Int } == [70, 7, 1])
         expect(mouse(browser).map { $0["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
         expect(mouse(browser).map { $0["button"] as? String } == ["none", "left", "left"])
@@ -2516,7 +2570,7 @@ func pointChecks() {
         expect(browser.count("Input.") == 0 && browser.count("DOM.getNodeForLocation") == 0)
     }
     // The window must still show what the picture shows.
-    for change in ["scrolled", "scrolled across", "wider", "taller", "zoomed", "document", "no document", "two documents", "pinched"] {
+    for change in ["scrolled", "scrolled across", "wider", "taller", "zoomed", "document", "no document", "pinched"] {
         let (browser, _, session) = pictured()
         switch change {
         case "scrolled": browser.scroll = 1
@@ -2526,11 +2580,10 @@ func pointChecks() {
         case "zoomed": browser.view["zoom"] = 1.1
         case "document": browser.nodes[0]["backendDOMNodeId"] = 2
         case "no document": browser.nodes[0]["role"] = ["value": "generic"]
-        case "two documents": browser.nodes.append(ax("99", "RootWebArea", "Page", backend: 99, parent: nil))
         default: browser.view["scale"] = 2
         }
         expect(session.run("point h1 10 10") == [change == "pinched" ? "DONE 4 OBSCURED" : "DONE 4 STALE"])
-        expect(browser.count("Input.") == 0 && browser.count("DOM.getNodeForLocation") == 0 && !session.over)
+        expect(browser.count("Input.") == 0 && !session.over)
     }
     // A picture during which the page moved, or of which it cannot be told what it shows, is only to look at: also
     // when an earlier one could be clicked on.
@@ -2610,7 +2663,7 @@ func pointChecks() {
     for hit in [nil, 0] as [Int?] {
         let (browser, _, session) = pictured()
         browser.hit = hit
-        expect(session.run("point h1 10 10") == [hit == nil ? "DONE 4 OBSCURED" : "DONE 4 OPENS_TAB"] && browser.count("Input.") == 0)
+        expect(session.run("point h1 10 10") == [hit == nil ? "DONE 4 OBSCURED" : "DONE 4 STALE"] && browser.count("Input.") == 0)
     }
     // Whatever would open a tab, at the spot or anywhere around it, and also through a label or an image map. It is
     // never opened instead, not even a link to the same site.
@@ -2645,7 +2698,7 @@ func pointChecks() {
         case "odd parent": (browser.nodes[1]["parentId"], browser.nodes[1]["backendDOMNodeId"]) = (7, 1)
         default: browser.dom[7] = nil
         }
-        expect(session.run("point h1 10 10") == [change == "undescribed" ? "DONE 4 STALE" : "DONE 4 OPENS_TAB"])
+        expect(session.run("point h1 10 10") == ["DONE 4 STALE"])
         expect(browser.count("Input.") == 0 && !session.over)
     }
     // 256 steps are followed, not one more.
@@ -2846,27 +2899,21 @@ func frameChecks() {
         start = browser.sent.count
         expect(session.run("click h2 1") == ["CLICKED", "DONE 7 OK"])
         let place = ["s-T1 DOM.getFrameOwner", "s-T1 DOM.getBoxModel"]
-        // Once the pointer is there, the spot is looked at again, in the frame and in the page, before the press.
-        // For a numbered control also whether it, or what it is in, has become something that opens a tab.
-        func strike(_ again: [String] = []) -> [String] {
-            ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "Target.getTargets", "s-F1 Page.getLayoutMetrics", "s-F1 DOM.getNodeForLocation"] + place
-                + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"] + again
-                + ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
-        }
-        expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets", "s-F1 Accessibility.getFullAXTree",
-                                               "s-F1 DOM.describeNode", "s-F1 DOM.describeNode", "s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics",
-                                               "s-F1 DOM.describeNode", "s-F1 DOM.getNodeForLocation"] + place
-                                              + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"] + strike(["s-F1 DOM.describeNode", "s-F1 DOM.describeNode"]))
+        let above = ["s-F1 DOM.describeNode", "s-F1 DOM.describeNode"], covered = place + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"]
+        let moved = ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
+        let pressing = ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
+        let checks = above + ["s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics", "s-F1 DOM.describeNode", "s-F1 DOM.getNodeForLocation"] + covered
+        expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets", "s-F1 Accessibility.getPartialAXTree"]
+            + checks + moved + ["s-F1 Accessibility.getPartialAXTree"] + checks + pressing)
         expect(pressed(browser) == [30, 20] && browser.last("DOM.getNodeForLocation")?["x"] as? Int == 130 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 70)
         expect(browser.last("DOM.getFrameOwner")?["frameId"] as? String == "F1" && browser.last("DOM.getBoxModel")?["backendNodeId"] as? Int == 40)
         inner.hit = 5
         start = browser.sent.count
         expect(session.run("point h2 110 65") == ["CLICKED", "DONE 8 OK"])
         // (The first exchange is the window check still owed for the click before.)
-        expect(steps(browser, from: start) == ["Target.getTargets", "Target.getTargets", "s-T1 Page.getLayoutMetrics", "s-T1 Accessibility.getFullAXTree",
-                                               "s-F1 Page.getLayoutMetrics", "s-F1 Accessibility.getFullAXTree"] + place
-                                              + ["s-F1 DOM.getNodeForLocation", "s-F1 DOM.describeNode", "s-F1 DOM.describeNode"] + place
-                                              + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"] + strike())
+        let pixel = ["s-T1 Page.getLayoutMetrics", "s-F1 Page.getLayoutMetrics"] + place
+            + ["s-T1 Accessibility.getPartialAXTree", "s-F1 DOM.getNodeForLocation", "s-F1 Accessibility.getPartialAXTree"] + above + covered
+        expect(steps(browser, from: start) == ["Target.getTargets", "Target.getTargets"] + pixel + moved + pixel + pressing)
         expect(pressed(browser) == [10, 15])
         expect(session.run("type h2 2 hello") == ["TYPED", "DONE 9 OK"] && session.run("key h2 ArrowLeft") == ["PRESSED", "DONE 10 OK"])
         expect(browser.sent.filter { $0.method.hasPrefix("Input.") || $0.method == "DOM.focus" }.allSatisfy { $0.session == "s-F1" })
@@ -2904,9 +2951,9 @@ func frameChecks() {
         expect(hits.first?.session == "s-F1" && hits.first?.params["x"] as? Int == inFrame.0 && hits.first?.params["y"] as? Int == inFrame.1)
         // (Twice the same: before the pointer goes there, and before the press.)
         let half = hits.count / 2, asked = Set(hits.dropFirst().prefix(half - 1).map { "\($0.params["x"]!) \($0.params["y"]!)" })
-        expect(half == onPage.count + 1 && hits.count == 2 * half && asked == Set(onPage.map { "\($0.0) \($0.1)" }))
-        expect((0..<half).allSatisfy { hits[$0].session == ($0 == 0 ? "s-F1" : "s-T1") && hits[$0].session == hits[$0 + half].session
-            && hits[$0].params["x"] as? Int == hits[$0 + half].params["x"] as? Int && hits[$0].params["y"] as? Int == hits[$0 + half].params["y"] as? Int })
+        let again = Set(hits.suffix(half - 1).map { "\($0.params["x"]!) \($0.params["y"]!)" })
+        expect(half == onPage.count + 1 && hits.count == 2 * half && asked == Set(onPage.map { "\($0.0) \($0.1)" }) && again == asked)
+        expect((0..<half).allSatisfy { hits[$0].session == ($0 == 0 ? "s-F1" : "s-T1") && hits[$0].session == hits[$0 + half].session })
     }
     // A pixel of the picture beside the frame is not in it, on any side, also where the frame's own border is drawn.
     for spot in ["99 60", "400 60", "110 49", "110 250"] {
