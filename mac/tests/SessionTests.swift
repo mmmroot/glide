@@ -41,6 +41,8 @@ final class Browser: Wire {
     // What the function called on an option answers, and boxes of single nodes where they differ from `quads`.
     var called: Fields = ["result": ["type": "string", "value": "chosen"]]
     var boxes = [Int: [[Double]]]()
+    // Below the window until something scrolls it in.
+    var away = false
     var oddBranch = false
 
     private func push(_ object: Fields) {
@@ -102,9 +104,13 @@ final class Browser: Wire {
         case "Page.captureScreenshot": if let shot { result["data"] = shot }
         case "Runtime.evaluate": result = page.answer
         case "DOM.describeNode":
-            guard let node = page.dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
+            guard var node = page.dom[params["backendNodeId"] as! Int] else { push(["id": id, "error": ["message": "x"]]); return }
+            // Without a depth Chrome tells the node and its children, and not what is in those.
+            if params["depth"] == nil { node["children"] = (node["children"] as? [Fields])?.map { $0.filter { $0.key != "children" } } }
             result["node"] = node
-        case "DOM.getContentQuads": result["quads"] = page.boxes[params["backendNodeId"] as! Int] ?? page.quads
+        case "DOM.getContentQuads":
+            result["quads"] = page.away ? [[10, 5010, 50, 5010, 50, 5030, 10, 5030]] : page.boxes[params["backendNodeId"] as! Int] ?? page.quads
+        case "DOM.scrollIntoViewIfNeeded": page.away = false
         case "DOM.resolveNode": result["object"] = ["type": "object", "objectId": "o\(params["backendNodeId"] as! Int)"]
         case "Runtime.callFunctionOn": result = page.called
         case "DOM.getNodeForLocation":
@@ -140,6 +146,9 @@ final class Seat {
     var running = true
     var clock: TimeInterval = 0
     var paused: (() -> Void)?
+    // How often a check of Chrome was begun beside a command, and how much had been sent when its result was waited for.
+    var begun = 0
+    var waited = [Int]()
     var kept = [Data]()
     var dropped = [String]()
     var keeps = true
@@ -192,7 +201,9 @@ func world() -> (Browser, Seat, Session) {
     browser.dom = [7: element("BUTTON", 7, [], children: [element("#text", 70)]), 8: element("INPUT", 8, ["type", "text"]),
                    9: element("A", 9, ["href", "/more?x=1"]), 10: element("BUTTON", 10), 11: element("INPUT", 11, ["TYPE", "Password"]),
                    1: element("#document", 1), 5: element("DIV", 5), 70: element("#text", 70)]
-    let desk = Desk(identity: { guard seat.running else { throw Outcome.identity }; return chromeID },
+    let check: () throws -> ProcessIdentity = { guard seat.running else { throw Outcome.identity }; return chromeID }
+    let desk = Desk(identity: check,
+                    start: { seat.begun += 1; return { seat.waited.append(browser.sent.count); return try check() } },
                     front: { seat.front },
                     activate: { seat.activated.append($0); if seat.restores { seat.front = $0 }; return seat.restores },
                     now: { seat.clock }, pause: { seat.clock += $0; seat.paused?() },
@@ -384,6 +395,52 @@ func sessionChecks() throws {
         expect(link.notes == ["DIALOG_DISMISSED", "DIALOG_DISMISSED"])
     }
 
+    // Several requests at once: each gets its own answer, in whatever order they come and whatever comes in between.
+    do {
+        final class Backwards: Wire {
+            let browser = Browser()
+            func send(_ text: String, until deadline: TimeInterval) throws { try browser.send(text, until: deadline) }
+            func receive(until deadline: TimeInterval) throws -> String {
+                if browser.closed || browser.queue.isEmpty { return try browser.receive(until: deadline) }
+                return browser.queue.removeLast()
+            }
+        }
+        var clock = 0.0
+        let wire = Backwards(), browser = wire.browser, link = Link(wire, now: { clock })
+        browser.dom = [1: element("ONE", 1), 3: element("THREE", 3)]
+        link.managed = ["s-T1"]
+        browser.events["DOM.getBoxModel"] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "alert"]]]
+        let asked: [(Method, Fields)] = [(.describe, ["backendNodeId": 1]), (.describe, ["backendNodeId": 2]), (.box, [:]), (.describe, ["backendNodeId": 3])]
+        func told(_ answers: [Result<Fields, Error>]) -> [String] {
+            answers.map { ((try? $0.get())?["node"] as? Fields)?["nodeName"] as? String ?? ((try? $0.get()) == nil ? "failed" : "other") }
+        }
+        expect(told(try link.calls(asked, on: "s-T1", until: 1)) == ["ONE", "failed", "other", "THREE"] && link.notes == ["DIALOG_DISMISSED"])
+        expect(browser.names() == ["DOM.describeNode", "DOM.describeNode", "DOM.getBoxModel", "DOM.describeNode", "Page.handleJavaScriptDialog"])
+        expect(Set(browser.sent.map(\.id)).count == 5)
+        expect(try link.calls([], until: 1).isEmpty)
+        // One that is never answered is incomplete, and its late answer is nobody's.
+        browser.silent = ["DOM.getBoxModel"]
+        expect(told(try link.calls(asked, on: "s-T1", until: 1)) == ["ONE", "failed", "failed", "THREE"])
+        browser.silent = []
+        browser.queue = ["{\"id\":\(browser.sent.last!.id),\"result\":{\"node\":{\"nodeName\":\"LATE\"}}}"]
+        expect(told(try link.calls([asked[0]], until: 1)) == ["ONE"])
+        browser.queue = []
+        // The time runs out between a press and its release: the release is sent all the same. Nothing is sent after that.
+        browser.hooks["Input.dispatchMouseEvent"] = { _, _ in clock = 5 }
+        let start = browser.sent.count, pair: [(Method, Fields)] = [(.mouse, ["type": "mousePressed"]), (.mouse, ["type": "mouseReleased"])]
+        _ = try link.calls(pair, on: "s-T1", until: 1)
+        expect(browser.sent.dropFirst(start).map { $0.params["type"] as? String } == ["mousePressed", "mouseReleased"] && browser.deadlines.last == 6)
+        rejects(.incomplete) { _ = try link.calls(pair, until: 1) }
+        expect(browser.sent.count == start + 2)
+        // A connection that is lost in between ends all of it.
+        clock = 0
+        browser.hooks["DOM.getBoxModel"] = { browser, _ in browser.closed = true }
+        rejects(.identity) { _ = try link.calls(asked, until: 1) }
+        let end = browser.sent.count
+        rejects(.identity) { _ = try link.calls(asked, until: 1) }
+        expect(link.closed && browser.sent.count == end)
+    }
+
     // Waiting for the owner's Allow that never comes.
     do {
         let (browser, _, session) = world()
@@ -515,10 +572,11 @@ func sessionChecks() throws {
     // The same proof is repeated immediately before the first input frame.
     // Right before and right after each step that runs page script, and again as the last exchange before the input.
     // (type's first tab list is its own proof before it reads the page, covered above.)
-    for (command, moments, script) in [("click h1 1", [1, 2, 3], "DOM.scrollIntoViewIfNeeded"), ("type h1 2 hello", [2, 3, 4], "DOM.focus"),
-                                       ("key h1 Enter", [1], "")] {
+    for (command, moments, script) in [("click h1 1", [2, 3, 4], "DOM.scrollIntoViewIfNeeded"), ("type h1 2 hello", [2, 3, 4], "DOM.focus"),
+                                       ("click h1 1", [1, 2], ""), ("key h1 Enter", [1], "")] {
         for moment in moments {
             let (browser, _, session) = held()
+            browser.away = script.contains("scroll")
             var calls = 0
             browser.hooks["Target.getTargets"] = { browser, _ in
                 calls += 1
@@ -528,7 +586,7 @@ func sessionChecks() throws {
             expect(browser.count("Input.") == 0 && browser.sent.last?.method == "Target.getTargets")
             // The step is not sent to a tab that has left; after a step that ran, only the tab list is read.
             if moment == moments[0], !script.isEmpty { expect(browser.count(script) == 0) }
-            if moment == moments[0] + 1 { expect(browser.names().suffix(2) == [script, "Target.getTargets"]) }
+            if moment == moments[0] + 1, !script.isEmpty { expect(browser.names().suffix(2) == [script, "Target.getTargets"]) }
         }
     }
 
@@ -550,17 +608,30 @@ func sessionChecks() throws {
         }
     }
 
-    // click: scroll, measure, hit-test, prove, then three mouse frames at the centre.
+    // click: measure, hit-test, prove, then three mouse frames at the centre.
     do {
         let (browser, seat, session) = held()
         let start = browser.sent.count
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
-        // Everything is checked before the pointer comes, and all of it again once it is there.
-        let above = ["DOM.describeNode", "DOM.describeNode"]
-        let checks = above + ["DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode", "DOM.getNodeForLocation"]
-        expect(browser.names(from: start) == ["Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getPartialAXTree"]
-            + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Target.getTargets", "Accessibility.getPartialAXTree"]
-            + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+        // Everything is checked before the pointer comes, and all of it again once it is there: the control, then what is
+        // above it and what is hit. The proof is an exchange of its own after that.
+        let checks = ["Accessibility.getPartialAXTree", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
+                      "DOM.describeNode", "DOM.describeNode", "DOM.getNodeForLocation"]
+        let clicking = checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Target.getTargets"]
+            + checks + ["Target.getTargets", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"]
+        expect(browser.names(from: start) == ["Target.getTargets"] + clicking)
+        // One that is outside the window, or covered where it is, is scrolled to, and then everything is checked anew.
+        for reason in ["away", "covered"] {
+            let (browser, _, session) = held()
+            if reason == "away" { browser.away = true } else {
+                browser.hit = 999
+                browser.hooks["DOM.scrollIntoViewIfNeeded"] = { browser, _ in browser.hit = 70 }
+            }
+            let start = browser.sent.count
+            expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
+            expect(browser.names(from: start) == ["Target.getTargets"] + (reason == "away" ? checks.dropLast() : checks)
+                + ["Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets"] + clicking)
+        }
         // The reply does not wait for a window: no time passes.
         expect(seat.clock == 0)
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
@@ -568,9 +639,9 @@ func sessionChecks() throws {
         expect(mouse.allSatisfy { $0.params["x"] as? Int == 30 && $0.params["y"] as? Int == 20 && $0.session == "s-T1" })
         expect(mouse.map { $0.params["clickCount"] as? Int } == [0, 1, 1])
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 20)
-        let deep = browser.last("DOM.describeNode")!
+        let deep = browser.sent.first { $0.method == "DOM.describeNode" && $0.params["depth"] != nil }!.params
         expect(deep["depth"] as? Int == -1 && deep["pierce"] as? Bool == true)
-        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 6)
+        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 5)
         expect(seat.activated.isEmpty && !session.over)
         // On a scrolled page the hit test takes the place in the page, the mouse the place in the window.
         browser.scroll = 2500.4
@@ -578,6 +649,93 @@ func sessionChecks() throws {
         // They are the same spot, also when the page is scrolled by a fraction of a pixel.
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2521)
         expect(browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }.suffix(3).allSatisfy { $0.params["x"] as? Int == 30 && near($0.params["y"], 20.6) })
+    }
+    // A second click on the same control: the pointer rests there already. Everything is checked once more, and pressed.
+    let resting = ["Target.getTargets", "Accessibility.getPartialAXTree", "DOM.getContentQuads",
+                   "Page.getLayoutMetrics", "DOM.describeNode", "DOM.describeNode", "DOM.describeNode", "DOM.getNodeForLocation", "Target.getTargets",
+                   "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"]
+    func moves(_ browser: Browser) -> Int { browser.sent.filter { $0.params["type"] as? String == "mouseMoved" }.count }
+    func presses(_ browser: Browser) -> Int { browser.sent.filter { $0.params["type"] as? String == "mousePressed" }.count }
+    do {
+        let (browser, _, session) = held()
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
+        for number in 4...6 {
+            let start = browser.sent.count
+            // (The list that the window check still owed has read is the first proof as well.)
+            expect(session.run("click h1 1") == ["CLICKED", "DONE \(number) OK"] && browser.names(from: start) == resting)
+        }
+        expect(moves(browser) == 1 && presses(browser) == 4)
+        // Looking at the page moves nothing.
+        expect(session.run("observe h1").last == "DONE 7 OK" && session.run("click h1 1") == ["CLICKED", "DONE 8 OK"] && moves(browser) == 1)
+    }
+    // Whatever else happened in between, or a control that is somewhere else now, sends the pointer again.
+    for between in ["click h1 4", "type h1 2 x", "key h1 Tab", "hover h1 1", "hover h1 4", "drag h1 1 4", "script h1 1", "point h1 10 10", "moved", "failed",
+                    "another tab", "covered"] {
+        let (browser, _, session) = plain()
+        browser.nodes[6] = ax("6", "button", "Inner", backend: 10, parent: "5")
+        browser.dom[10] = element("BUTTON", 10, [], children: [element("#text", 70)])
+        expect(session.run("observe h1").last == "DONE 3 OK" && session.run("picture h1").last == "DONE 4 OK")
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 5 OK"])
+        switch between {
+        case "moved": browser.quads = [[10, 30, 50, 30, 50, 50, 10, 50]]
+        case "failed":
+            browser.fail = ["Input.dispatchMouseEvent"]
+            expect(session.run("click h1 1") == ["DONE 6 INCOMPLETE"])
+            browser.fail = []
+        case "another tab":
+            expect(session.run("open https://example.com/two").first == "OPENED h2" && session.run("observe h2").last == "DONE 7 OK")
+            expect(session.run("click h2 1") == ["CLICKED", "DONE 8 OK"])
+        case "covered":
+            browser.hit = 999
+            expect(session.run("click h1 1") == ["DONE 6 OBSCURED"])
+            browser.hit = 70
+        default:
+            browser.boxes = between.hasPrefix("drag") ? [10: [[10, 60, 50, 60, 50, 80, 10, 80]]] : [:]
+            browser.hitAt = between.hasPrefix("drag") ? { _, _ in 70 } : nil
+            expect(session.run(between).last == "DONE 6 OK")
+            browser.boxes = [:]
+        }
+        let start = moves(browser), pressed = presses(browser)
+        expect(session.run("click h1 1").first == "CLICKED" && presses(browser) == pressed + 1)
+        // (Being refused moved nothing, and the pointer still rests where it was.)
+        expect(moves(browser) == start + (between == "covered" ? 0 : 1))
+    }
+    // A resting pointer is no reason to press what is not the same any more.
+    for (trick, outcome) in [("renamed", "STALE"), ("gone", "STALE"), ("document", "STALE"), ("covered", "OBSCURED"), ("newtab", "OPENS_TAB"), ("form", "OPENS_TAB"),
+                             ("menu", "CHOOSE_OPTION"), ("elsewhere", "LEFT_SITE")] {
+        let (browser, _, session) = held()
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
+        switch trick {
+        case "renamed": browser.nodes[1]["name"] = ["value": "Delete everything"]
+        case "gone": browser.nodes.remove(at: 1)
+        case "document": browser.nodes[0]["backendDOMNodeId"] = 2; browser.dom[2] = element("#document", 2)
+        case "covered": browser.hit = 999
+        case "newtab": browser.dom[7] = element("BUTTON", 7, ["formtarget", "_blank"], children: [element("#text", 70)])
+        case "form": browser.dom[1] = element("FORM", 1, ["target", "_blank"])
+        case "menu": browser.dom[7] = element("SELECT", 7, [], children: [element("#text", 70)])
+        default: browser.hooks["DOM.getNodeForLocation"] = { browser, _ in browser.pages["T1"]?.url = "https://other.example/" }
+        }
+        expect(session.run("click h1 1") == ["DONE 4 \(outcome)"] && presses(browser) == 1)
+    }
+    // A control with very much in it still says what it is before that is too much to look through.
+    for (name, attributes, outcome) in [("SELECT", [String](), "CHOOSE_OPTION"), ("BUTTON", ["formtarget", "_blank"], "OPENS_TAB"), ("DIV", [], "INCOMPLETE")] {
+        let (browser, _, session) = held()
+        browser.dom[7] = element(name, 7, attributes, children: [element("DIV", 99, [], children: (100..<5200).map { element("OPTION", $0) })])
+        expect(session.run("click h1 1") == ["DONE 3 \(outcome)"] && browser.count("Input.") == 0)
+    }
+    // The list read at the start of a command is the first proof only while it is fresh and says where the tab is.
+    for (trick, lists) in [("fresh", 1), ("old", 2), ("empty", 2)] {
+        let (browser, seat, session) = held()
+        expect(session.run("key h1 Tab") == ["PRESSED", "DONE 3 OK"])
+        var asked = 0
+        browser.hooks["Target.getTargets"] = { browser, _ in
+            asked += 1
+            if trick == "old", asked == 1 { seat.clock += 0.06 }
+            if trick == "empty" { browser.pages["T1"]?.url = asked == 1 ? "" : "https://example.com/app" }
+        }
+        let start = browser.sent.count
+        expect(session.run("key h1 Tab") == ["PRESSED", "DONE 4 OK"])
+        expect(browser.names(from: start).prefix { $0 == "Target.getTargets" }.count == lists)
     }
     // Nor is an element clicked outside a page area of a broken size.
     for (quad, size) in [([780.0, 10, 820, 10, 820, 30, 780, 30], (800.5, 600.0)), ([10.0, 580, 50, 580, 50, 620, 10, 620], (800.0, 600.5))] {
@@ -682,6 +840,7 @@ func sessionChecks() throws {
     // Scrolling the control into view runs page script. Whatever it changes is seen before the click.
     for (trick, outcome) in [("formtarget", "OPENS_TAB"), ("form", "OPENS_TAB"), ("renamed", "STALE"), ("nested", "OPENS_TAB")] {
         let (browser, _, session) = held()
+        browser.away = true
         browser.hooks["DOM.scrollIntoViewIfNeeded"] = { browser, _ in
             switch trick {
             case "formtarget": browser.dom[7] = element("BUTTON", 7, ["formtarget", "_blank"], children: [element("#text", 70)])
@@ -695,6 +854,7 @@ func sessionChecks() throws {
     // A control that cannot be scrolled to is not clicked; if it is also no longer what was listed, that is what is said.
     do {
         let (browser, _, session) = held()
+        browser.away = true
         browser.fail = ["DOM.scrollIntoViewIfNeeded"]
         expect(session.run("click h1 1") == ["DONE 3 INCOMPLETE"] && browser.count("Input.") == 0)
         browser.nodes[1]["ignored"] = true
@@ -703,8 +863,8 @@ func sessionChecks() throws {
     // A window opened by the scroll step is dealt with at once, however the click would have ended.
     for ending in ["clicked", "stale", "newtab", "refused", "covered", "unscrollable", "late"] {
         let (browser, seat, session) = held()
+        browser.away = true
         switch ending {
-        case "stale": browser.nodes[1]["name"] = ["value": "Other"]
         case "newtab": browser.dom[7] = element("A", 7, ["target", "_blank"])
         case "refused": browser.dom[7] = element("BUTTON", 7, ["formtarget", "_blank"])
         case "covered": browser.hit = 999
@@ -715,11 +875,18 @@ func sessionChecks() throws {
             browser.order.append("P1")
             browser.pages["P1"] = ("https://ads.example/", "T1")
             seat.front = 45
+            if ending == "stale" { browser.nodes[1]["name"] = ["value": "Other"] }
             if ending == "late" { seat.clock += 20 }
         }
         expect(session.run("click h1 1") == ["FOCUS RESTORED", "DONE 3 FOCUS_TAKEN"])
-        expect(browser.count("Input.") == 0 && browser.count("Target.createTarget") == 0 && browser.count("Accessibility.") == 1)
+        expect(browser.count("Input.") == 0 && browser.count("Target.createTarget") == 0 && browser.count("Accessibility.") == 2)
         expect(browser.pages["P1"] == nil && seat.activated == [900] && session.over)
+    }
+    // Something above the control that Chrome does not describe could open a tab: nothing is pressed.
+    do {
+        let (browser, _, session) = held()
+        browser.dom[1] = nil
+        expect(session.run("click h1 1") == ["DONE 3 STALE"] && browser.count("Input.") == 0)
     }
     // The walk must end at the page itself: a loose branch or a parent that is not a name refuses.
     for trick in ["detached", "numeric"] {
@@ -761,7 +928,7 @@ func sessionChecks() throws {
         expect(session.run("type h1 2 hello  wide world") == ["TYPED", "DONE 3 OK"])
         expect(Array(browser.names(from: start).prefix(12)) == [
             "Target.getTargets", "Accessibility.getPartialAXTree", "DOM.describeNode", "Target.getTargets", "DOM.focus", "Target.getTargets",
-            "Accessibility.getFullAXTree", "DOM.describeNode", "Target.getTargets",
+            "Accessibility.getPartialAXTree", "DOM.describeNode", "Target.getTargets",
             "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.insertText"])
         expect(browser.last("Input.insertText")?["text"] as? String == "hello  wide world")
         let keys = browser.sent.filter { $0.method == "Input.dispatchKeyEvent" }.map(\.params)
@@ -784,6 +951,39 @@ func sessionChecks() throws {
         expect(session.run(command) == ["DONE 3 \(outcome)"])
         expect(browser.count("Input.") == 0)
         expect(browser.count("DOM.focus") == (refusal == "unfocused" ? 1 : 0))
+    }
+
+    // A field that has the focus already is not focused again, and everything about it is checked all the same.
+    for (trick, outcome) in [("", "OK"), ("password", "PROTECTED_FIELD"), ("readonly", "NOT_EDITABLE"), ("disabled", "NOT_EDITABLE"), ("renamed", "STALE"),
+                             ("select", "CHOOSE_OPTION"), ("elsewhere", "LEFT_SITE")] {
+        let (browser, _, session) = held()
+        expect(session.run("type h1 2 one").last == "DONE 3 OK" && browser.count("DOM.focus") == 1)
+        switch trick {
+        case "password": browser.dom[8] = element("INPUT", 8, ["type", "password"])
+        case "readonly", "disabled":
+            browser.nodes[3]["properties"] = [["name": "focused", "value": ["value": true]], ["name": trick, "value": ["value": true]]]
+        case "renamed": browser.nodes[3]["name"] = ["value": "Other"]
+        case "select": browser.dom[8] = element("SELECT", 8, [])
+        case "elsewhere": browser.hooks["DOM.describeNode"] = { browser, _ in browser.pages["T1"]?.url = "https://other.example/" }
+        default: break
+        }
+        let start = browser.sent.count, typed = browser.count("Input.")
+        expect(session.run("type h1 2 two") == (outcome == "OK" ? ["TYPED", "DONE 4 OK"] : ["DONE 4 \(outcome)"]))
+        expect(browser.count("DOM.focus") == 1 && browser.count("Input.") == typed + (outcome == "OK" ? 3 : 0))
+        if outcome == "OK" {
+            expect(browser.names(from: start) == ["Target.getTargets", "Accessibility.getPartialAXTree", "DOM.describeNode", "Target.getTargets",
+                                                 "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.insertText", "Target.getTargets"])
+        }
+    }
+    // A field that is gone once it has the focus is no field to type into, and without the keys that select what is in
+    // the field no text is sent.
+    do {
+        let (browser, _, session) = held()
+        browser.hooks["DOM.focus"] = { browser, _ in browser.nodes.removeAll { $0["backendDOMNodeId"] as? Int == 8 } }
+        expect(session.run("type h1 2 hello") == ["DONE 3 NOT_EDITABLE"] && browser.count("Input.") == 0)
+        let (other, _, second) = held()
+        other.fail = ["Input.dispatchKeyEvent"]
+        expect(second.run("type h1 2 hello") == ["DONE 3 INCOMPLETE"] && other.count("Input.dispatchKeyEvent") == 2 && other.count("Input.insertText") == 0)
     }
 
     // Taking focus runs page script. Whatever it changes is seen before any text is sent.
@@ -843,14 +1043,17 @@ func sessionChecks() throws {
                             ("click h1 1", "Input.dispatchMouseEvent"), ("key h1 Enter", "Input.dispatchKeyEvent"),
                             ("point h1 10 10", "Input.dispatchMouseEvent")] {
         let (browser, seat, session) = pictured()
+        browser.away = step.contains("scroll")
         browser.fail = [step]
         expect(session.run(command) == ["DONE 4 INCOMPLETE"] && !session.over)
-        expect(browser.count("Input.") == (step.hasPrefix("Input.") ? 1 : 0) && seat.activated.isEmpty)
+        // (A key goes up whatever became of its going down. The pointer's move fails before anything is pressed.)
+        expect(browser.count("Input.") == (step.hasPrefix("Input.") ? command.hasPrefix("key") ? 2 : 1 : 0) && seat.activated.isEmpty)
     }
     // A step that uses up the command's time gets its check, and the command then gets no extra time.
     for (command, step, failing) in [("click h1 1", "DOM.scrollIntoViewIfNeeded", true), ("click h1 1", "DOM.scrollIntoViewIfNeeded", false),
                                      ("type h1 2 hello", "DOM.focus", false)] {
         let (browser, seat, session) = held()
+        browser.away = step.contains("scroll")
         if failing { browser.fail = [step] }
         browser.hooks[step] = { _, _ in seat.clock += 20 }
         let start = browser.sent.count
@@ -873,12 +1076,14 @@ func sessionChecks() throws {
     // The owner switching to Chrome during a command, with no new tab, is not the page's doing.
     for step in ["DOM.scrollIntoViewIfNeeded", "Input.dispatchMouseEvent"] {
         let (browser, seat, session) = held()
+        browser.away = true
         browser.hooks[step] = { _, _ in seat.front = 45 }
         expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"] && seat.activated.isEmpty && !session.over)
     }
     // Nor is the owner's own new tab early in a command followed by their switch to Chrome later in it.
     do {
         let (browser, seat, session) = held()
+        browser.away = true
         browser.hooks["DOM.scrollIntoViewIfNeeded"] = { browser, _ in
             browser.order.append("O1")
             browser.pages["O1"] = ("https://mail.example/", nil)
@@ -981,12 +1186,35 @@ func sessionChecks() throws {
         expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
     }
 
-    // A different or missing Chrome ends the session before anything is sent.
-    do {
-        let (browser, seat, session) = held()
-        seat.running = false
+    // A different or missing Chrome ends the session, whatever the command. Until that is known only reads are sent, not
+    // even the answer to a dialog, and what they answered is never told.
+    let reads: Set = ["Target.getTargets", "Accessibility.getFullAXTree", "Accessibility.getPartialAXTree", "DOM.describeNode", "DOM.getContentQuads",
+                      "DOM.getNodeForLocation", "Page.getLayoutMetrics", "DOM.getFrameOwner", "DOM.getBoxModel"]
+    expect(Set(Method.allCases.filter(\.reads).map(\.rawValue)) == reads)
+    for command in ["click h1 1", "click h1 3", "click h1 9", "type h1 2 x", "type h1 5 x", "key h1 Enter", "key h1 F9", "observe h1", "find h1 Add", "wait h1 Add",
+                    "changes h1", "picture h1", "picture h1 anyway", "point h1 10 10", "hover h1 1", "drag h1 1 3", "read h1 1", "script h1 1",
+                    "upload h1 1 /missing", "open https://example.com/x", "hold https://example.com/app", "close h1", "nonsense", "quit"] {
+        for prompt in [false, true] {
+            let (browser, seat, session) = pictured()
+            seat.running = false
+            if prompt {
+                for method in reads { browser.events[method] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "alert"]]] }
+            }
+            let start = browser.sent.count
+            expect(session.run(command) == ["DONE 4 CHROME_UNAVAILABLE"] && session.over && session.lost)
+            expect(Set(browser.names(from: start)).isSubset(of: reads) && seat.kept.count == 1 && seat.activated.isEmpty)
+            let end = browser.sent.count
+            expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"] && browser.sent.count == end)
+        }
+    }
+    // The check is begun once with every command, and waited for once: before the first request that is no read, or
+    // before the reply.
+    for (command, before) in [("click h1 1", 9), ("key h1 Enter", 1), ("type h1 2 x", 4), ("observe h1", 2), ("nonsense", 0)] {
+        let (browser, seat, session) = plain()
+        (seat.begun, seat.waited) = (0, [])
         let start = browser.sent.count
-        expect(session.run("click h1 1") == ["DONE 3 CHROME_UNAVAILABLE"] && session.over && browser.sent.count == start)
+        expect(session.run(command).last?.hasPrefix("DONE 3 ") == true && seat.begun == 1)
+        expect(seat.waited == [start + before + (command == "observe h1" ? 1 : 0)])
     }
 
     // So does a connection that Chrome closed.
@@ -2909,21 +3137,22 @@ func frameChecks() {
         start = browser.sent.count
         expect(session.run("click h2 1") == ["CLICKED", "DONE 7 OK"])
         let place = ["s-T1 DOM.getFrameOwner", "s-T1 DOM.getBoxModel"]
-        let above = ["s-F1 DOM.describeNode", "s-F1 DOM.describeNode"], covered = place + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"]
+        let above = ["s-F1 DOM.describeNode", "s-F1 DOM.describeNode"]
+        let control = ["s-F1 Accessibility.getPartialAXTree", "s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics", "s-F1 DOM.describeNode"], covered = place + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation"]
         let moved = ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
         let pressing = ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
-        let checks = above + ["s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics", "s-F1 DOM.describeNode", "s-F1 DOM.getNodeForLocation"] + covered
-        expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets", "s-F1 Accessibility.getPartialAXTree"]
-            + checks + moved + ["s-F1 Accessibility.getPartialAXTree"] + checks + pressing)
+        let checks = control + above + ["s-F1 DOM.getNodeForLocation"] + covered
+        expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets"]
+            + checks + moved + checks + pressing)
         expect(pressed(browser) == [30, 20] && browser.last("DOM.getNodeForLocation")?["x"] as? Int == 130 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 70)
         expect(browser.last("DOM.getFrameOwner")?["frameId"] as? String == "F1" && browser.last("DOM.getBoxModel")?["backendNodeId"] as? Int == 40)
         inner.hit = 5
         start = browser.sent.count
         expect(session.run("point h2 110 65") == ["CLICKED", "DONE 8 OK"])
-        // (The first exchange is the window check still owed for the click before.)
+        // (The first exchange is the window check still owed for the click before. It is the proof as well.)
         let pixel = ["s-T1 Page.getLayoutMetrics", "s-F1 Page.getLayoutMetrics"] + place
             + ["s-T1 Accessibility.getPartialAXTree", "s-F1 DOM.getNodeForLocation", "s-F1 Accessibility.getPartialAXTree"] + above + covered
-        expect(steps(browser, from: start) == ["Target.getTargets", "Target.getTargets"] + pixel + moved + pixel + pressing)
+        expect(steps(browser, from: start) == ["Target.getTargets"] + pixel + moved + pixel + pressing)
         expect(pressed(browser) == [10, 15])
         expect(session.run("type h2 2 hello") == ["TYPED", "DONE 9 OK"] && session.run("key h2 ArrowLeft") == ["PRESSED", "DONE 10 OK"])
         expect(browser.sent.filter { $0.method.hasPrefix("Input.") || $0.method == "DOM.focus" }.allSatisfy { $0.session == "s-F1" })
