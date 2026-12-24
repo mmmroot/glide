@@ -19,14 +19,23 @@ final class FakePhone: PhoneScreen {
 
     func parts() throws -> [Part] {
         if broken { throw Outcome.incomplete }
+        reads += 1
         return [app] + listed
     }
-    func part(at spot: CGPoint) throws -> Part? {
+    var asked = [CGPoint]()
+    var reads = 0
+    func parts(at spots: [CGPoint]) throws -> [Part?] {
+        asked += spots
+        return spots.map(what)
+    }
+    func what(_ spot: CGPoint) -> Part? {
         clock += slow
         if let (area, parts) = sheet, area.contains(spot),
            let part = parts.first(where: { $0.frame.offsetBy(dx: area.minX, dy: area.minY).contains(spot) }) { return part }
         return over.last { $0.frame.contains(spot) } ?? listed.last { $0.frame.contains(spot) } ?? app
     }
+    var pages = [Int32: [Part]]()
+    func page(of pid: Int32) throws -> [Part]? { pages[pid] }
     var became: String?         // The key of the element that took the place of the one asked for.
     func again(_ part: Part) throws -> Part? {
         var now = listed.first { $0.key == part.key }
@@ -34,6 +43,10 @@ final class FakePhone: PhoneScreen {
         return now
     }
     func turn() throws -> Turn { turned }
+    var drew: Double?
+    func drawn() -> TimeInterval? { drew }
+    var readied = 0
+    func ready() { readied += 1 }
     func touch(_ spot: CGPoint, _ contact: Contact) throws {
         touches.append((spot, contact))
         if contact == .end { onTouch(spot) }
@@ -88,6 +101,9 @@ enum PhoneTests {
         waiting()
         turning()
         others()
+        hollow()
+        labels()
+        resting()
         if failed > 0 { exit(1) }
         print("ok: Phone")
     }
@@ -126,6 +142,28 @@ enum PhoneTests {
                      part(9, "AXGroup", "Page", 0, 70, 400, 640, pid: 2)].reversed()
         let page = one.run("observe").lines.dropFirst().dropLast().map { String($0.dropFirst(8)) }
         expect(page == ["button \"Back\"", "field \"Email\"", "link \"Terms\""], "the page's parts, from top to bottom: \(page)")
+        // A page that names what it shows is asked only there, so that also what is small is found. A link over two lines
+        // has nothing in its middle. What the app itself covers is left out.
+        let ground = part(9, "AXGroup", "Page", 0, 70, 400, 640, pid: 2), tiny = part(3, "AXLink", "3", 311, 407, 6, 8, pid: 2)
+        let wrapped = part(5, "AXLink", "Two lines", 10, 515, 380, 45, pid: 2)
+        let gaps = [part(8, "AXGroup", "", 10, 515, 290, 20, pid: 2), part(8, "AXGroup", "", 100, 535, 290, 25, pid: 2)]
+        fake.over = [ground, tiny, wrapped] + gaps
+        fake.asked = []
+        expect(!one.run("observe").lines.contains { $0.contains("\"3\"") }, "too small to be found by points")
+        let blind = fake.asked.count
+        fake.pages = [2: [tiny, wrapped, part(4, "AXLink", "Under", 10, 745, 40, 20, pid: 2)]]
+        fake.asked = []
+        let whole = one.run("observe").lines
+        expect(whole.contains { $0.contains("\"3\"") } && whole.contains { $0.contains("Two lines") }, "named by the page: \(whole)")
+        expect(!whole.contains { $0.contains("Under") }, "not what lies behind the app's own")
+        expect(fake.asked.count < blind / 3, "with few questions: \(fake.asked.count), before \(blind)")
+        fake.touches = []
+        expect(one.run("tap \"Two lines\"").ok && fake.touches[0].0 == CGPoint(x: 16.0 / 400, y: 552.0 / 800), "its last line is touched: \(fake.touches.first?.0 ?? .zero)")
+        // A frame within the page tells places of its own: then every point is asked, as without the page's help.
+        fake.pages[2]?.append(part(6, "AXButton", "In a frame", 5, 5, 60, 30, pid: 2))
+        fake.over.append(part(6, "AXButton", "In a frame", 209, 605, 60, 30, pid: 2))
+        expect(one.run("observe").lines.contains { $0.contains("In a frame") }, "what the page does not place is searched for")
+        fake.pages = [:]
         // A sheet of another process tells places within itself and lies over an area that fills the screen.
         fake.over = []
         fake.listed = [part(1, "AXGroup", "dismiss popup", 0, 0, 400, 800)]
@@ -146,6 +184,13 @@ enum PhoneTests {
         let slow = one.run("observe").lines
         expect(slow.contains { $0.contains("Send") } && slow.dropLast().last == "PARTLY", "a slow page: \(slow)")
         expect(one.run("tap \(ref("Send", one))").lines.contains("PARTLY"), "told after a step too")
+        fake.over.append(part(2, "AXLink", "Late", 57, 583, 16, 13, pid: 2))
+        fake.drew = 0
+        expect(!one.run("observe").lines.contains { $0.contains("Late") }, "not asked there")
+        fake.slow = 0
+        expect(one.run("tap \"Late\"").ok, "what was read in part is read again before a step, though nothing was drawn")
+        fake.slow = 0.012
+        fake.drew = nil
         fake.listed = []
         fake.over = [part(9, "AXGroup", "", 0, 70, 400, 720, pid: 2)]
         expect(last("picture", one) == "INCOMPLETE", "not every point was asked, so it is not known to tell nothing")
@@ -353,6 +398,94 @@ enum PhoneTests {
         expect(fake.touches[0].0 == CGPoint(x: 0.9, y: 0.25), "a tap in landscape")
     }
 
+    // A bar and a row of days that hold buttons and name none, behind a heading that reaches under the bar.
+    static func hollow() {
+        let fake = FakePhone(), one = phone(fake)
+        var bar = part(1, "AXGroup", "", 0, 60, 400, 54), days = part(2, "AXGroup", "Which days?", 20, 262, 360, 44)
+        var tabs = part(3, "AXGroup", "Tab Bar", 0, 720, 400, 80), page = part(4, "AXGroup", "", 0, 0, 400, 800)
+        (bar.leaf, days.leaf, tabs.leaf, page.leaf) = (true, true, true, true)
+        fake.listed = [page, bar, days, tabs, part(5, "AXHeading", "Two to go", 0, -5, 400, 320)]
+        fake.over = (0..<7).map { part(10 + $0, "AXButton", "Day \($0)", 20 + Double($0) * 52, 262, 46, 44) }
+            + (0..<4).map { part(20 + $0, "AXRadioButton", "Tab \($0)", 22 + Double($0) * 83, 724, 104, 54) }
+            + [part(30, "AXButton", "Account", 16, 66, 36, 36), part(31, "AXButton", "New", 346, 66, 35, 36)]
+        let lines = one.run("observe").lines.joined(separator: "\n")
+        for wanted in (0..<7).map({ "Day \($0)" }) + (0..<4).map({ "Tab \($0)" }) + ["Account", "New"] {
+            expect(lines.contains("\"\(wanted)\""), "\(wanted) is listed")
+        }
+        expect(fake.asked.count < 500, "an area that fills the screen is not searched finely: \(fake.asked.count)")
+        fake.onTouch = { _ in fake.over[1].selected = true }
+        let begun = fake.clock
+        expect(one.run("tap \"Day 1\"").lines.contains { $0.hasPrefix("+ ") && $0.contains("selected") }, "a change of one of them is told")
+        expect(fake.clock - begun < 1, "and noticed at once: \(fake.clock - begun)")
+        // Off the screen there is nothing to ask.
+        fake.asked = []
+        fake.listed[2].frame.origin.y = 900
+        _ = one.run("observe")
+        expect(fake.asked.allSatisfy { $0.y < 800 }, "only the screen is asked")
+        // Slow answers: a row is not looked into without an end.
+        fake.listed = (0..<9).map { var row = part(40 + $0, "AXGroup", "", 0, Double($0) * 80, 400, 80); row.leaf = true; return row }
+        fake.slow = 0.05
+        expect(one.run("observe").lines.contains("PARTLY"), "told when it was cut short")
+    }
+
+    static func labels() {
+        let fake = FakePhone(), one = phone(fake)
+        fake.listed = [part(1, "AXHeading", "Pay", 0, 40), part(2, "AXButton", "Pay", 0, 100), part(3, "AXButton", "Pay later", 0, 200),
+                       part(4, "AXTextField", "Full name", 0, 300), part(5, "AXButton", "Add", 0, 400), part(6, "AXButton", "Add", 0, 500),
+                       part(7, "AXButton", "Say \"hi\"", 0, 600), part(8, "AXStaticText", "Terms", 0, 700)]
+        fake.onTouch = { spot in fake.listed[3].focused = CGRect(x: 0, y: 300, width: 100, height: 40).contains(CGPoint(x: spot.x * 400, y: spot.y * 800)) }
+        fake.onKey = { usage, _ in fake.listed[3].value = usage == 42 ? String(fake.listed[3].value.dropLast()) : fake.listed[3].value + "x" }
+        func touched(_ command: String) -> Double { fake.touches = []; _ = one.run(command); return ((fake.touches.first?.0.y ?? 0) * 800).rounded() }
+        expect(touched("tap \"Pay\"") == 120, "the control with the whole label, not the heading and not a longer one")
+        expect(touched("tap \"Pay l\"") == 220, "the start of only one label")
+        expect(touched("tap \"Say \\\"hi\\\"\"") == 620, "a label written as it is listed")
+        expect(last("tap \"Ad\"", one) == "AMBIGUOUS" && last("tap \"Add\"", one) == "AMBIGUOUS", "two that fit")
+        expect(last("tap \"Buy\"", one) == "NOT_FOUND" && last("tap \"Term\"", one) == "NOT_FOUND", "none, or only the start of a text")
+        expect(touched("tap \"Terms\"") == 720, "a text that no control shares its label with")
+        expect(last("tap \"\"", one) == "INVALID_REQUEST", "no label")
+        expect(one.run("type \"Full name\" Ann Lee").ok && fake.listed[3].value == "Ann Lee", "a field by its label: \(fake.listed[3].value)")
+        expect(last("type \"Full name\"", one) == "INVALID_REQUEST", "a label and nothing to type")
+        expect(last("scroll down \"Full name\"", one) == "OK", "a scroll over a label with a space")
+    }
+
+    // While the display draws nothing, the screen of the last step is the screen of the next.
+    static func resting() {
+        let fake = FakePhone(), one = phone(fake)
+        fake.listed = [part(1, "AXButton", "Pay", 0, 100), part(2, "AXButton", "Add", 0, 200)]
+        fake.drew = -1
+        _ = one.run("observe")
+        func reads(_ command: String) -> Int { fake.reads = 0; fake.onTouch = { _ in fake.did.append("\(fake.reads)") }; fake.did = []; _ = one.run(command); return Int(fake.did.first ?? "") ?? -1 }
+        expect(reads("tap \"Pay\"") == 0, "not read again before the touch")
+        expect(reads("tap \"Add\"") == 0, "nor after a step")
+        fake.clock += 1
+        fake.drew = fake.clock
+        expect(reads("tap \"Pay\"") == 1, "looked at again once something was drawn")
+        fake.clock += 1
+        fake.drew = fake.clock
+        fake.listed[0].frame.origin.y = 300
+        fake.touches = []
+        expect(one.run("tap \"Pay\"").ok && fake.touches[0].0.y == 0.4, "a control that moved is touched where it is now")
+        fake.listed[0].frame.origin.y = 100
+        _ = one.run("observe")
+        fake.drew = nil
+        expect(reads("tap \"Pay\"") == 1, "and while it is not known")
+        fake.drew = -1
+        _ = one.run("observe")
+        fake.over = [part(9, "AXButton", "Accept", 0, 90, 400, 60)]
+        fake.touches = []
+        expect(last("tap \"Pay\"", one) == "OBSCURED" && fake.touches.isEmpty, "what is at the spot is asked all the same")
+        fake.over = []
+        fake.listed[0].label = "Paid"
+        fake.reads = 0
+        _ = one.run("observe")
+        expect(fake.reads == 1 && last("tap \"Paid\"", one) == "OK", "`observe` always reads")
+        fake.readied = 0
+        _ = one.run("observe")
+        expect(fake.readied == 0, "looking sends nothing")
+        _ = one.run("tap \"Paid\"")
+        expect(fake.readied > 0, "a step connects")
+    }
+
     static func others() {
         let fake = FakePhone(), one = phone(fake)
         fake.listed = [part(1, "AXButton", "Pay", 0, 100)]
@@ -360,6 +493,8 @@ enum PhoneTests {
         let ys = fake.touches.map(\.0.y)
         expect(fake.touches.first?.1 == .start && fake.touches.last?.1 == .end && ys.first! > ys.last!, "down moves the finger up")
         expect(ys.allSatisfy { $0 > 0.1 && $0 < 0.9 }, "away from the edges")
+        let moves = zip(ys, ys.dropFirst()).map { $0 - $1 }.filter { $0 > 0 }
+        expect(moves.last! < moves.first! / 100, "the finger rests before it is lifted, so that the page does not run on: \(moves.last! / moves.first!)")
         expect(last("scroll sideways", one) == "INVALID_REQUEST", "a direction")
         expect(one.run("key Enter").ok && fake.did == ["key 40"], "a key")
         expect(last("key F5", one) == "INVALID_REQUEST", "not a key")
