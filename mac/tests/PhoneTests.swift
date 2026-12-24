@@ -431,6 +431,19 @@ enum PhoneTests {
         let under = one.run("tap \(ref("Done", one))").lines
         expect(under.contains { $0.contains("New\"") }, "what is under the alert: \(under)")
         fake.onTime = { _ in }
+        // The same when what comes is found only by its points, all of it.
+        fake.onTouch = { _ in
+            let due = fake.clock + 1
+            fake.listed = []
+            fake.onTime = {
+                if $0 >= due { fake.over = [part(20, "AXButton", "Pay", 0, 200, 200, 90, pid: 2)] }
+                if $0 >= due + 0.2, fake.over.count == 1 { fake.over.append(part(21, "AXButton", "Later", 0, 400, 200, 90, pid: 2)) }
+            }
+        }
+        let page = one.run("tap \(ref("New", one))").lines
+        expect(page.contains { $0.contains("Pay\"") } && page.contains { $0.contains("Later\"") }, "a page under the alert: \(page)")
+        fake.onTime = { _ in }
+        (fake.over, fake.listed) = ([], [part(10, "AXButton", "New", 0, 100)])
         fake.onTouch = { _ in fake.listed = [] }
         var begun = fake.clock
         let none = one.run("tap \(ref("New", one))").lines
@@ -521,15 +534,19 @@ enum PhoneTests {
         // An empty field without a label shows a word of its own, which is its value.
         let named = fake.listed
         (fake.listed[3].label, fake.listed[3].value) = ("", "Title")
-        fake.listed.append(part(97, "AXHeading", "Title", 0, 660))
         expect(one.run("type \"Title\" Tea").ok && fake.listed[3].value == "Tea", "a field by the word it shows: \(fake.listed[3].value)")
-        expect(last("type \"Tit\" Tea", one) == "NOT_FOUND", "not by a part of what it holds")
-        (fake.listed[3].value, fake.listed[3].subrole) = ("Title", "AXSecureTextField")
-        expect(touched("tap \"Title\"") == 680, "what a protected field holds is no label")
-        (fake.listed[3].label, fake.listed[3].subrole) = ("Full name", "")
-        expect(touched("tap \"Title\"") == 680, "nor what was written into a field that has one")
-        (fake.listed[3].label, fake.listed[3].role) = ("", "AXSlider")
-        expect(touched("tap \"Title\"") == 680, "nor what another control is set to")
+        expect(last("type \"Te\" Tea", one) == "NOT_FOUND", "not by a part of it")
+        fake.listed[3].value = "Pay l"
+        expect(touched("tap \"Pay l\"") != 220, "what a field shows whole, before the start of another label")
+        fake.listed[3].value = "Terms"
+        expect(touched("tap \"Terms\"") == 720, "what has the label, before what a field shows")
+        for change in [{ $0.subrole = "AXSecureTextField" }, { $0.label = "Full name" }, { $0.role = "AXSlider" }] as [(inout Part) -> Void] {
+            let kept = fake.listed[3]
+            fake.listed[3].value = "Title"
+            change(&fake.listed[3])
+            expect(last("tap \"Title\"", one) == "NOT_FOUND", "not a protected field, one with a label, or another control")
+            fake.listed[3] = kept
+        }
         fake.listed = named
         // An identifier that comes late changes the name, not the control.
         let early = ref("later", one)
