@@ -547,7 +547,7 @@ func sessionChecks() throws {
         expect(browser.names(from: start) == [
             "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getFullAXTree",
             "DOM.describeNode", "DOM.describeNode", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
-            "DOM.getNodeForLocation", "Target.getTargets", "Input.dispatchMouseEvent", "Page.getLayoutMetrics", "DOM.getNodeForLocation",
+            "DOM.getNodeForLocation", "Target.getTargets", "Input.dispatchMouseEvent", "Page.getLayoutMetrics", "DOM.getNodeForLocation", "Target.getTargets",
             "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
         // The reply does not wait for a window: no time passes.
         expect(seat.clock == 0)
@@ -558,7 +558,7 @@ func sessionChecks() throws {
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 20)
         let deep = browser.sent.last { $0.method == "DOM.describeNode" }!.params
         expect(deep["depth"] as? Int == -1 && deep["pierce"] as? Bool == true)
-        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 4)
+        expect(browser.names(from: start).filter { $0 == "Target.getTargets" }.count == 5)
         expect(seat.activated.isEmpty && !session.over)
         // On a scrolled page the hit test takes the place in the page, the mouse the place in the window.
         browser.scroll = 2500.4
@@ -1187,6 +1187,14 @@ func gestureChecks() throws {
     func intercepted(_ data: Any = data, on channel: String = "s-T1") -> Fields {
         ["method": "Input.dragIntercepted", "sessionId": channel, "params": ["data": data]]
     }
+    // Chrome reports a drag once the button is down.
+    func drags(_ browser: Browser, _ events: [Fields]) {
+        browser.hooks["Input.dispatchMouseEvent"] = { page, params in
+            guard params["type"] as? String == "mousePressed" else { return }
+            page.events["Input.dispatchMouseEvent"] = events
+            page.hooks["Input.dispatchMouseEvent"] = nil
+        }
+    }
     func switches(_ browser: Browser) -> [Bool?] {
         browser.sent.filter { $0.method == "Input.setInterceptDrags" }.map { $0.params["enabled"] as? Bool }
     }
@@ -1202,7 +1210,7 @@ func gestureChecks() throws {
         let names = browser.names(), press = names.firstIndex(of: "Input.dispatchMouseEvent")!
         expect(names[press - 1] == "Target.getTargets" && names.lastIndex(of: "DOM.scrollIntoViewIfNeeded")! < names.firstIndex(of: "DOM.getNodeForLocation")!)
         // What the page declares draggable: Chrome reports the drag, and it is carried on without the files in it.
-        browser.events["Input.dispatchMouseEvent"] = [intercepted(on: "s-X"), intercepted(["items": "x"]), intercepted(), intercepted(["items": [], "dragOperationsMask": 1])]
+        drags(browser, [intercepted(on: "s-X"), intercepted(["items": "x"]), intercepted(), intercepted(["items": [], "dragOperationsMask": 1])])
         expect(session.run("drag h1 6 7") == ["DRAGGED", "DONE 4 OK"])
         let drops = browser.sent.filter { $0.method == "Input.dispatchDragEvent" }.map(\.params)
         expect(drops.map { $0["type"] as? String } == ["dragEnter", "dragOver", "drop"])
@@ -1244,11 +1252,9 @@ func gestureChecks() throws {
             sent += 1
             if problem == "press" { page.fail = sent == 2 ? ["Input.dispatchMouseEvent"] : [] }
             if problem == "late", sent == 4 { seat.clock += 16 }
+            if problem == "drop", sent == 2 { page.events["Input.dispatchMouseEvent"] = [intercepted()] }
         }
-        if problem == "drop" {
-            browser.events["Input.dispatchMouseEvent"] = [intercepted()]
-            browser.fail = ["Input.dispatchDragEvent"]
-        }
+        if problem == "drop" { browser.fail = ["Input.dispatchDragEvent"] }
         expect(session.run("drag h1 6 7") == ["DONE 3 INCOMPLETE"])
         expect(mouse(browser).last?["type"] as? String == "mouseReleased" && switches(browser) == [true, false])
         expect(mouse(browser).filter { $0["type"] as? String == "mouseReleased" }.count == 1)
@@ -1260,7 +1266,7 @@ func gestureChecks() throws {
         expect(session.run("drag h1 6 7") == ["DONE 3 CHROME_UNAVAILABLE"] && mouse(browser).count == 1 && switches(browser) == [true])
         let (other, _, second) = form()
         other.hooks["Input.dispatchDragEvent"] = { page, _ in if page.pages["P1"] == nil { popup(page) } }
-        other.events["Input.dispatchMouseEvent"] = [intercepted()]
+        drags(other, [intercepted()])
         expect(second.run("drag h1 6 7").last == "DONE 3 FOCUS_TAKEN" && switches(other) == [true] && seat.activated.isEmpty)
         let (_, _, _, third) = framed()
         expect(third.run("observe h2").last?.hasSuffix(" OK") == true && third.run("drag h2 1 2").last?.hasSuffix("INVALID_REQUEST") == true)
@@ -1413,6 +1419,54 @@ func gestureChecks() throws {
                 expect(reply == (command.hasPrefix("click") ? ["CLICKED", "DONE 3 OK"] : ["DONE 3 NO_FILE_FIELD"]))
                 expect(presses.map { $0["y"] as? Int } == [case_ == "moves" ? 330 : 310])
             }
+        }
+    }
+
+    // And what the pointer made of the control or the page counts, not what they were before it came.
+    for (change, outcome) in [("wrapped", "OPENS_TAB"), ("renamed", "STALE"), ("reloaded", "STALE"), ("left", "LEFT_SITE"), ("window", "FOCUS_TAKEN"),
+                              ("asked", "NO_FILE_FIELD")] {
+        for command in ["click h1 6", "upload h1 6 \(paper)"] {
+            let (browser, _, session) = form()
+            var first = true
+            browser.hooks["Input.dispatchMouseEvent"] = { page, _ in
+                guard first else { return }
+                first = false
+                switch change {
+                case "left": page.pages["T1"]!.url = "https://other.example/"; return
+                case "window": popup(page); return
+                case "asked": page.events["Input.dispatchMouseEvent"] = [chooser()]; return
+                case "wrapped": page.dom[1] = element("FORM", 1, ["target", "_blank"])
+                case "renamed": page.nodes[8]["name"] = ["value": "Delete"]
+                default: page.nodes[0]["backendDOMNodeId"] = 2; page.dom[2] = element("#document", 2)
+                }
+                page.boxes[50] = box(10, 320)
+                page.hitAt = { _, y in y == 330 ? 50 : 999 }
+            }
+            let reply = session.run(command), presses = mouse(browser).filter { $0["type"] as? String != "mouseMoved" }
+            if change == "asked" {
+                // A chooser that the pointer alone opened is blocked, and gets no file.
+                expect(reply == (command.hasPrefix("click") ? ["CLICKED", "FILE_PICKER_BLOCKED", "DONE 3 OK"] : ["FILE_PICKER_BLOCKED", "DONE 3 \(outcome)"]))
+            } else { expect(reply.last == "DONE 3 \(outcome)" && presses.isEmpty && session.over == (change == "window")) }
+            expect(given(browser).isEmpty && browser.created == 0)
+        }
+    }
+    // A point of a picture is not aimed again, and a frame that the page moved or covered is.
+    for change in ["scrolled", "other", "covered"] {
+        for (command, retries) in [("point h1 10 10", false), ("point h2 110 60", false), ("click h2 1", true)] where change != "covered" || command.contains("h2") {
+            let (browser, inner, _, session) = framed()
+            let page = command.contains("h2") ? inner : browser, hit = page.hitAt
+            var first = true
+            browser.hooks["Input.dispatchMouseEvent"] = { _, _ in
+                guard first else { return }
+                first = false
+                switch change {
+                case "scrolled": page.scroll += 5
+                case "other": page.hitAt = { x, y in page.hitAt = hit; return 9999 }
+                default: let under = browser.hitAt; browser.hitAt = { x, y in browser.hitAt = under; return 9999 }
+                }
+            }
+            expect(session.run(command) == (retries ? ["CLICKED", "DONE 6 OK"] : ["DONE 6 STALE"]))
+            expect(mouse(browser).filter { $0["type"] as? String != "mouseMoved" }.count == (retries ? 2 : 0))
         }
     }
 
@@ -2364,7 +2418,7 @@ func pointChecks() {
         expect(browser.names(from: start) == [
             "Target.getTargets", "Page.getLayoutMetrics", "Accessibility.getFullAXTree", "DOM.getNodeForLocation",
             "DOM.describeNode", "DOM.describeNode", "DOM.describeNode", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Page.getLayoutMetrics", "DOM.getNodeForLocation",
+            "Input.dispatchMouseEvent", "Page.getLayoutMetrics", "DOM.getNodeForLocation", "Target.getTargets",
             "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
         expect(browser.sent.filter { $0.method == "DOM.describeNode" }.suffix(3).map { $0.params["backendNodeId"] as? Int } == [70, 7, 1])
         expect(mouse(browser).map { $0["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
@@ -2767,7 +2821,7 @@ func frameChecks() {
         let place = ["s-T1 DOM.getFrameOwner", "s-T1 DOM.getBoxModel"]
         // Once the pointer is there, the spot is looked at again, in the frame and in the page, before the press.
         let strike = ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "s-F1 Page.getLayoutMetrics", "s-F1 DOM.getNodeForLocation"] + place
-            + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation", "s-F1 Input.dispatchMouseEvent", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
+            + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation", "Target.getTargets", "s-F1 Input.dispatchMouseEvent", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
         expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets", "s-F1 Accessibility.getFullAXTree",
                                                "s-F1 DOM.describeNode", "s-F1 DOM.describeNode", "s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics",
                                                "s-F1 DOM.describeNode", "s-F1 DOM.getNodeForLocation"] + place
