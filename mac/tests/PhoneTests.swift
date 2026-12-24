@@ -28,6 +28,7 @@ final class FakePhone: PhoneScreen {
         asked += spots
         return spots.map(what)
     }
+    func part(at spot: CGPoint) throws -> Part? { try parts(at: [spot])[0] }
     func what(_ spot: CGPoint) -> Part? {
         clock += slow
         if let (area, parts) = sheet, area.contains(spot),
@@ -163,6 +164,20 @@ enum PhoneTests {
         fake.pages[2]?.append(part(6, "AXButton", "In a frame", 5, 5, 60, 30, pid: 2))
         fake.over.append(part(6, "AXButton", "In a frame", 209, 605, 60, 30, pid: 2))
         expect(one.run("observe").lines.contains { $0.contains("In a frame") }, "what the page does not place is searched for")
+        fake.pages = [:]
+        // A small control that changes is seen by the quick look before a step.
+        fake.over = [ground, tiny, part(2, "AXLink", "Next", 30, 320, 60, 20, pid: 2)]
+        fake.pages = [2: [tiny]]
+        fake.clock = 10
+        _ = one.run("observe")
+        fake.drew = 11
+        fake.clock = 12
+        fake.over[1].label = "4"
+        fake.onTouch = { _ in fake.over[1].label = "5" }
+        let changes = one.run("tap \"Next\"").lines
+        expect(changes.contains { $0.contains("- ") && $0.contains("\"4\"") } && !changes.contains { $0.contains("\"3\"") }, "told since the step, not since before it: \(changes)")
+        fake.onTouch = { _ in }
+        fake.drew = nil
         fake.pages = [:]
         // A sheet of another process tells places within itself and lies over an area that fills the screen.
         fake.over = []
@@ -445,6 +460,9 @@ enum PhoneTests {
         expect(last("tap \"\"", one) == "INVALID_REQUEST", "no label")
         expect(one.run("type \"Full name\" Ann Lee").ok && fake.listed[3].value == "Ann Lee", "a field by its label: \(fake.listed[3].value)")
         expect(last("type \"Full name\"", one) == "INVALID_REQUEST", "a label and nothing to type")
+        fake.listed[3].label = "Size 6\" tall"
+        expect(one.run("type \"Size 6\\\" tall\" 72 cm").ok && fake.listed[3].value == "72 cm", "a label with a quotation mark and a space: \(fake.listed[3].value)")
+        fake.listed[3].label = "Full name"
         expect(last("scroll down \"Full name\"", one) == "OK", "a scroll over a label with a space")
     }
 
@@ -466,6 +484,19 @@ enum PhoneTests {
         fake.touches = []
         expect(one.run("tap \"Pay\"").ok && fake.touches[0].0.y == 0.4, "a control that moved is touched where it is now")
         fake.listed[0].frame.origin.y = 100
+        // Another element that tells the same is touched as the one that is there now.
+        fake.listed[0].key = "1/77"
+        fake.clock += 1
+        fake.drew = fake.clock
+        expect(one.run("tap \"Pay\"").ok, "an element that took the place of one like it")
+        // A quick look that did not get round proves nothing.
+        fake.over = [part(1, "AXButton", "Send", 100, 600, 200, 50, pid: 2)]
+        _ = one.run("observe")
+        fake.clock += 1
+        fake.drew = fake.clock
+        fake.slow = 0.09
+        expect(reads("tap \"Pay\"") == 2, "read again when the quick look was cut short")
+        (fake.slow, fake.over) = (0, [])
         _ = one.run("observe")
         fake.drew = nil
         expect(reads("tap \"Pay\"") == 1, "and while it is not known")

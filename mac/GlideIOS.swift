@@ -233,8 +233,9 @@ final class Simulator: PhoneScreen {
 
     private func sendAhead(_ elements: [NSObject]) {
         guard let everything else { return }
+        var seen = Set<String>()
         questions.sendAhead(everything, about: elements.compactMap { unsafeBitCast($0, to: Translated.self).translation }
-            .filter { known[partName($0)] == nil })
+            .filter { known[partName($0)] == nil && seen.insert(partName($0)).inserted })
     }
 
     private func answered<T>(_ work: () throws -> T) throws -> T {
@@ -263,6 +264,7 @@ final class Simulator: PhoneScreen {
     // The translator puts the first question there is; the others are copies of it, sent without waiting for each other.
     func parts(at spots: [CGPoint]) throws -> [Part?] {
         try answered {
+            questions.forget()
             if spot == nil {
                 questions.asked = []
                 _ = translator.object(at: .zero, 0, token)
@@ -284,22 +286,27 @@ final class Simulator: PhoneScreen {
             let all = answers.lock.withLock { answers.value ?? [:] }
             guard all.count == spots.count else { throw Outcome.incomplete }
             let there = spots.indices.map { unsafeBitCast(all[$0]!, to: Answer.self).translationResponse.flatMap(element) }
-            var seen = Set<String>()
-            sendAhead(there.compactMap { $0 }.filter { seen.insert(partName(unsafeBitCast($0, to: Translated.self).translation!)).inserted })
+            sendAhead(there.compactMap { $0 })
             return there.map { $0.flatMap { part($0) } }
         }
+    }
+
+    func part(at spot: CGPoint) throws -> Part? {
+        known = [:]
+        return try parts(at: [spot])[0]
     }
 
     // A page is one element that names no children, but it answers what VoiceOver asks to find the next one.
     func page(of pid: Int32) throws -> [Part]? {
         try answered {
+            questions.forget()
             guard let object = translator.application(pid), let root = element(object),
                   let tops = unsafeBitCast(root, to: Attributes.self).value("AXChildren") as? [NSObject] else { return nil }
             var shown: [NSObject]?
             for top in tops where part(top)?.hollow == true {
                 let every: [String: Any] = ["AXSearchKey": "AXAnyTypeSearchKey", "AXDirection": "AXDirectionNext", "AXResultsLimit": 500,
                                             "AXVisibleOnly": true, "AXImmediateDescendantsOnly": false]
-                guard let found = unsafeBitCast(top, to: Attributes.self).value("AXUIElementsForSearchPredicate", every) as? [NSObject] else { continue }
+                guard let found = unsafeBitCast(top, to: Attributes.self).value("AXUIElementsForSearchPredicate", every) as? [NSObject] else { return nil }
                 shown = (shown ?? []) + found
             }
             guard let shown, shown.count < 500 else { return nil }
@@ -311,6 +318,7 @@ final class Simulator: PhoneScreen {
     func again(_ part: Part) throws -> Part? {
         guard let element = elements[part.key] else { return nil }
         known[part.key] = nil
+        questions.forget()
         return try answered { self.part(element) }
     }
 

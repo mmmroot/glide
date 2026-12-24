@@ -245,7 +245,7 @@ The simulator is always named by its identifier; Glide never picks one and never
 | `tap k3m9x` | Touches that control. `tap "Gift wrap"` does it by its label: the whole label, or the start of only one control's (`AMBIGUOUS` when several share it). `type` and `scroll` take a label too. |
 | `type k3m9x some text` | Replaces the content of that text field. |
 | `key Enter` | Enter, Escape, Backspace, Tab or Space. |
-| `scroll down` | Also `up`, `left`, `right`: moves on by up to half a screen. `scroll down k3m9x` does it over that control. |
+| `scroll down` | Also `up`, `left`, `right`: moves on by about half a screen. `scroll down k3m9x` does it over that control. |
 | `home` | The Home button. |
 | `open com.apple.Preferences` | Starts an app, or opens an address such as `https://…` or an app's own scheme. |
 | `picture` | Stores a picture of a screen that tells nothing, one pixel per point: `PICTURE <width> <height> <path>` (one per simulator, in Glide's private folder, replaced by the next). Otherwise `READ_INSTEAD`; `picture anyway` takes it all the same. |

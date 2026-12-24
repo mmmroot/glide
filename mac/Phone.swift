@@ -5,7 +5,7 @@ import Foundation
 // is behind `PhoneScreen`, so the tests run all of this.
 
 // One element of the screen, as the simulator's accessibility tells it.
-struct Part {
+struct Part: Equatable {
     var key: String             // the element itself: its process and its number there
     var pid: Int32 = 0
     var role: String
@@ -38,10 +38,6 @@ enum Turn: String {
     }
 }
 
-extension PhoneScreen {
-    func part(at spot: CGPoint) throws -> Part? { try parts(at: [spot]).first ?? nil }
-}
-
 enum Contact: UInt64 { case start = 0, position = 1, end = 2 }
 
 protocol PhoneScreen: AnyObject {
@@ -49,6 +45,8 @@ protocol PhoneScreen: AnyObject {
     func parts() throws -> [Part]
     // What is at each of these spots, asked side by side.
     func parts(at spots: [CGPoint]) throws -> [Part?]
+    // What is at this spot now, whatever was told of it before.
+    func part(at spot: CGPoint) throws -> Part?
     // What the web page of this process shows, or nil when it has none. A frame within the page tells places of its own.
     func page(of pid: Int32) throws -> [Part]?
     // The same element as it is now.
@@ -128,13 +126,13 @@ struct Reading {
     let refs: [String]
     let entries: [Entry]
     let own: [Part]         // What the app itself names, everything of it.
-    let glance: Set<Entry>  // What a quick look tells, to see whether the screen moves.
+    let glance: Set<Entry>  // The same without the order, in which neighbours can change places by a hair.
     let spots: [CGPoint]    // Where a quick look asks,
     let foreign: Bool       // and whether it also looks for parts of other processes, because there are some.
     let partly: Bool        // Not every point was asked: the answers came too slowly.
     let blank: Bool         // Most of the screen has nobody to tell what is there: a page still on its way.
 
-    init(_ all: [Part], own: [Part], glance quick: [Part], spots: [CGPoint], foreign: Bool, blank: Bool, partly: Bool) throws {
+    init(_ all: [Part], own: [Part], spots: [CGPoint], foreign: Bool, blank: Bool, partly: Bool) throws {
         guard let app = all.first, app.role == "AXApplication", app.frame.width > 0, app.frame.height > 0
         else { throw Outcome.incomplete }
         self.app = app
@@ -143,7 +141,7 @@ struct Reading {
         self.spots = spots
         self.foreign = foreign
         (parts, refs, entries) = Self.list(all, of: app)
-        glance = Set(Self.list(quick, of: app).2)
+        glance = Set(entries)
         self.own = own
     }
 
@@ -226,7 +224,7 @@ final class Phone {
             try tell(since: before, &lines)
         case "type":
             // Up to the first space, or up to the end of a label in quotation marks.
-            guard let end = rest.hasPrefix("\"") ? rest.range(of: "\" ") : rest.range(of: " "), end.upperBound < rest.endIndex
+            guard let end = rest.range(of: #"^("(\\.|[^"\\])*"|[^" ]+) "#, options: .regularExpression), end.upperBound < rest.endIndex
             else { throw Outcome.arguments }
             try type(String(rest[end.upperBound...]), into: rest[..<end.upperBound].trimmingCharacters(in: .whitespaces), &lines)
         case "key":
@@ -271,8 +269,7 @@ final class Phone {
         guard let last, !last.reading.partly else { return try look() }
         if let drawn = screen.drawn(), drawn < last.begun { return last.reading }
         let begun = now(), next = try read(quick: (last.reading.spots, last.reading.foreign))
-        guard next.glance == last.reading.glance, next.app.key == last.reading.app.key,
-              next.own.map(\.frame) == last.reading.own.map(\.frame) else { return try look() }
+        guard !next.partly, next.glance == last.reading.glance, next.own == last.reading.own else { return try look() }
         self.last = (last.reading, begun)
         return last.reading
     }
@@ -376,9 +373,9 @@ final class Phone {
                 ($0.frame.minY.rounded(), $0.frame.minX, $0.key) < ($1.frame.minY.rounded(), $1.frame.minX, $1.key)
             }
         }
-        let glance = listed(), spots = places.values.sorted { ($0.y, $0.x) < ($1.y, $1.x) }, blank = others.isEmpty && Double(bare) > app.frame.width * app.frame.height / 80 / 60 * 0.6
+        let blank = others.isEmpty && Double(bare) > app.frame.width * app.frame.height / 80 / 60 * 0.6
         if !others.isEmpty, quick == nil, try !pages() { try search(26, 13) }
-        return try Reading(listed(), own: all, glance: glance, spots: spots, foreign: !others.isEmpty, blank: blank, partly: partly)
+        return try Reading(listed(), own: all, spots: places.values.sorted { ($0.y, $0.x) < ($1.y, $1.x) }, foreign: !others.isEmpty, blank: blank, partly: partly)
     }
 
     private struct Target {
@@ -515,7 +512,7 @@ final class Phone {
             }
             if now() - begun >= 6 { return (try look(), resting) }
             if moved || whole != nil { pause(0.05); continue }
-            guard let reading = try? read(own: next?.own) else { continue }
+            guard let reading = try? read(own: next?.own) else { pause(0.05); continue }
             whole = (reading, started)
             (spots, wide) = (reading.spots, opening || reading.foreign)
         }
