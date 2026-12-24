@@ -515,6 +515,24 @@ enum PhoneTests {
         fake.listed[2].key = "1/99"
         expect(last("tap \(early)", one) == "STALE", "not another element")
         fake.listed[2].key = "1/3"
+        for change in [{ $0.label = "Pay never" }, { $0.role = "AXLink" }, { $0.subrole = "AXToggle" }] as [(inout Part) -> Void] {
+            let kept = fake.listed[2]
+            change(&fake.listed[2])
+            expect(last("tap \(early)", one) == "STALE", "not one that is something else now")
+            fake.listed[2] = kept
+        }
+        // Two that cannot be told apart share a name; it never becomes one of them.
+        let whole = fake.listed
+        fake.listed[2].id = ""
+        let alone = ref("later", one)
+        fake.listed.append(fake.listed[2])
+        fake.listed[fake.listed.count - 1].key = "1/98"
+        let shared = ref("later", one)
+        expect(shared != alone && last("tap \(shared)", one) == "AMBIGUOUS", "two of one name")
+        expect(last("tap \(alone)", one) == "STALE", "a name that changed because of the other one, not of an identifier")
+        for place in [2, fake.listed.count - 1] { fake.listed[place].id = "pay.\(place)" }
+        expect(last("tap \(shared)", one) == "STALE", "neither of the two")
+        fake.listed = whole
         expect(last("scroll down \"Full name\"", one) == "OK", "a scroll over a label with a space")
     }
 
