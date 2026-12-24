@@ -142,6 +142,17 @@ enum PhoneTests {
         fake.onTouch = { _ in fake.listed += letters }
         begun = fake.clock
         expect(one.run("tap \"Done\"").lines.first == "+ keyboard" && fake.clock - begun < 1.4, "and came back")
+        // One of another process that went away before the step is not told as what the step did.
+        fake.onTouch = { _ in fake.listed[0].label = "Finished" }
+        fake.listed = [part(300, "AXButton", "Done", 0, 100)]
+        fake.over = letters.map { var key = $0; (key.pid, key.key) = (2, "2" + key.key); return key }
+        expect(one.run("observe").lines.contains("keyboard"), "a keyboard of another process")
+        fake.over = []
+        fake.clock += 1
+        fake.drew = fake.clock
+        let done = one.run("tap \"Done\"").lines
+        expect(!done.contains("- keyboard") && done.contains { $0.contains("Finished") }, "only what the step did: \(done)")
+        fake.drew = nil
         fake.onTouch = { _ in }
         fake.listed = (0..<10).map { part(100 + $0, "AXButton", String($0), Double($0 % 3) * 100, 400 + Double($0 / 3) * 60) }
         expect(one.run("observe").lines.count == 12, "a number pad is told")
