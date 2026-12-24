@@ -2,7 +2,7 @@
 """Times a fixed journey through `glide-chrome session` on the offline fixture. Evidence only, never a gate.
 
     mac/tests/fixture/serve.sh 47613 &
-    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture] [script] [text]
+    python3 mac/tests/fixture/journey.py build/glide-chrome 47613 [popup] [serve] [picture] [script] [text] [forms]
 
 It talks only to the session's standard input and output and names only the loopback fixture. With `serve` it
 starts a kept session (`glide-chrome serve`) instead and hands it every command with its own `glide-chrome send`,
@@ -30,12 +30,15 @@ drop-down and waits for a promise. With `popup` as well, the window is opened by
 With `text` it does a whole task without a picture: it reads the states of controls, finds a control 700 rows down and
 clicks it, and is told what each step changed (`changes`), also when that comes later, on a page that never rests and
 after a link; and `picture` must be refused until something is drawn.
+
+With `forms` it chooses from drop-downs, hands over a small file it wrote itself (into a file field, and behind a button),
+drags, hovers and waits 6 s for a text, and checks what the page says arrived, and that a refused step changed nothing.
 """
-import atexit, os, re, stat, statistics, subprocess, sys, time
+import atexit, os, re, stat, statistics, subprocess, sys, tempfile, time
 
 binary, port, modes = sys.argv[1], int(sys.argv[2]), set(sys.argv[3:])
-if modes - {'popup', 'serve', 'picture', 'script', 'text'}:
-    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture] [script] [text]')
+if modes - {'popup', 'serve', 'picture', 'script', 'text', 'forms'}:
+    sys.exit('usage: journey.py BINARY PORT [popup] [serve] [picture] [script] [text] [forms]')
 kept = 'serve' in modes
 page = f'http://127.0.0.1:{port}/fixture/'
 
@@ -111,6 +114,52 @@ def listed(lines, form):
         if found:
             return found.groups()
     sys.exit(f'not listed: {form}')
+
+
+def forms():
+    """Drop-downs, files, dragging, hovering and waiting; answers a line of evidence."""
+    tab = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/forms/')[0][0]).group(0)
+    must(f'wait {tab} got nothing')
+    page, took = must(f'observe {tab}')[0], []
+
+    def step(line, *names, want=None, rest=''):
+        """One step on named controls: what the page must say arrived, or the refusal, after which it says what it said."""
+        asked = f'{line} {tab} ' + ' '.join(control(page, name) for name in names) + rest
+        old = listed(must(f'find {tab} got')[0], '(got .*)')
+        reply, ms = run(asked)
+        if want.isupper():
+            if reply[-1].split(' ')[-1] != want or listed(must(f'find {tab} got')[0], '(got .*)') != old:
+                sys.exit(f'{line} {names}: {reply[-1]} (wanted {want} and no change)')
+            return
+        if not reply[-1].endswith(' OK') or not run(f'wait {tab} {want}')[0][-1].endswith(' OK'):
+            sys.exit(f'{line} {names}: {reply[-1]}; the page says {must(f"find {tab} got")[0][0]}')
+        took.append(f'{line} {ms:.0f}')
+
+    # July begins like January and June: exactly one input and one change must arrive.
+    step('click', 'July', want='got 2 change July false')
+    step('click', 'July', want='got 2 change July false')
+    step('click', 'Alpha', want='got 4 change Alpha true')
+    for name in ('Never', 'Much later', 'Bolt'):
+        step('click', name, want='NOT_EDITABLE')
+    step('click', 'Month', want='CHOOSE_OPTION')
+    with tempfile.NamedTemporaryFile('w', prefix='glide ', suffix=' file.txt') as file, tempfile.NamedTemporaryFile('w') as other:
+        for each, words in ((file, 'hello'), (other, 'again')):
+            each.write(words)
+            each.flush()
+        step('upload', 'Direct', want='got 5 file direct hello true', rest=' ' + file.name)
+        step('upload', 'Choose later', want='got 6 file behind hello true', rest=' ' + file.name)
+        # (Another one: Chrome does not tell the page when a field gets the file it already has.)
+        step('upload', 'Choose a picture', want='got 7 file behind again true', rest=' ' + other.name)
+        step('upload', 'No file', want='NO_FILE_FIELD', rest=' ' + file.name)
+        with tempfile.NamedTemporaryFile(prefix='.glide-') as hidden:
+            step('upload', 'Direct', want='PROTECTED_FILE', rest=' ' + hidden.name)
+    step('drag', 'Handle', 'Bin', want='handle true')
+    step('drag', 'Card', 'Bin', want='the card true')
+    step('drag', 'Card', 'Far away', want='OBSCURED')
+    step('hover', 'Over', want='Only while pointed at')
+    step('click', 'Soon', want='Now it is here')
+    run(f'close {tab}')
+    return 'forms: ' + ', '.join(took) + ' ms'
 
 
 def points(tab):
@@ -336,6 +385,8 @@ before = front()
 pictures, pictured, pointed, framed, scripted = [], '', '', '', ''
 if 'text' in modes:
     print(texts() + f'; frontmost application {"unchanged" if front() == before else "CHANGED"}')
+if 'forms' in modes:
+    print(forms() + f'; frontmost application {"unchanged" if front() == before else "CHANGED"}')
 if 'script' in modes:
     canvas = re.search(r'h\d+', must(f'open http://127.0.0.1:{port}/canvas/')[0][0]).group(0)
     for _ in range(40):
