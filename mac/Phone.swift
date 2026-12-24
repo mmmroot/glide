@@ -5,7 +5,7 @@ import Foundation
 // is behind `PhoneScreen`, so the tests run all of this.
 
 // One element of the screen, as the simulator's accessibility tells it.
-struct Part {
+struct Part: Equatable {
     var key: String             // the element itself: its process and its number there
     var pid: Int32 = 0
     var role: String
@@ -19,6 +19,8 @@ struct Part {
     var focused = false
     var frame = CGRect.zero
     var spot: CGPoint?          // Where iOS says a touch activates it: a switch is at the end of its row.
+    var leaf = false            // It names no children.
+    var hollow: Bool { leaf && role == "AXGroup" }  // It holds others all the same: a tab bar, a row of days, a page.
 }
 
 // How the interface is turned on the panel. Touches are given on the panel.
@@ -41,10 +43,19 @@ enum Contact: UInt64 { case start = 0, position = 1, end = 2 }
 protocol PhoneScreen: AnyObject {
     // The app in front, itself first, then everything it tells, in its order. A part that did not answer is an error.
     func parts() throws -> [Part]
+    // What is at each of these spots, asked side by side.
+    func parts(at spots: [CGPoint]) throws -> [Part?]
+    // What is at this spot now, whatever was told of it before.
     func part(at spot: CGPoint) throws -> Part?
+    // What the web page of this process shows, or nil when it has none. A frame within the page tells places of its own.
+    func page(of pid: Int32) throws -> [Part]?
     // The same element as it is now.
     func again(_ part: Part) throws -> Part?
     func turn() throws -> Turn
+    // When the display last drew something, or nil while that is not known.
+    func drawn() -> TimeInterval?
+    // A touch or a key follows.
+    func ready()
     func touch(_ spot: CGPoint, _ contact: Contact) throws
     func press(usage: UInt64, shift: Bool) throws
     func home() throws
@@ -94,10 +105,14 @@ private func withoutKeyboard(_ parts: [Part]) -> (parts: [Part], keyboard: Bool)
     return (parts.filter { !(letter($0) && area.contains($0.frame)) && !($0.role == "AXButton" && keys.contains($0.id)) }, true)
 }
 
+private func identity(_ part: Part) -> String {
+    [String(part.pid), part.role, part.subrole, part.label, part.id].map { "\($0.utf8.count):\($0)" }.joined()
+}
+
 // Five letters or digits that follow from what the control is: its process, role, name and identifier. Controls that
 // share all of these also count their place, so one that moved is gone rather than mistaken for its neighbour.
 private func shortNames(_ parts: [Part]) -> [String] {
-    let plain = parts.map { [String($0.pid), $0.role, $0.subrole, $0.label, $0.id].map { "\($0.utf8.count):\($0)" }.joined() }
+    let plain = parts.map(identity)
     let count = Dictionary(plain.map { ($0, 1) }, uniquingKeysWith: +)
     return zip(parts, plain).map { part, name in
         let frame = part.frame
@@ -114,18 +129,28 @@ struct Reading {
     let parts: [Part]
     let refs: [String]
     let entries: [Entry]
-    let glance: [Entry]     // What a quick look tells, to see whether the screen moves.
+    let own: [Part]         // What the app itself names, everything of it.
+    // What is there and how often, to see whether the screen moves. Without the order, in which neighbours can change
+    // places by a hair, and without the place, which a quick look at another process's sheet tells less exactly.
+    let glance: [String: Int]
+    let spots: [CGPoint]    // Where a quick look asks,
+    let foreign: Bool       // and whether it also looks for parts of other processes, because there are some.
     let partly: Bool        // Not every point was asked: the answers came too slowly.
     let blank: Bool         // Most of the screen has nobody to tell what is there: a page still on its way.
 
-    init(_ all: [Part], glance quick: [Part]? = nil, blank: Bool = false, partly: Bool = false) throws {
+    init(_ all: [Part], own: [Part], spots: [CGPoint], foreign: Bool, blank: Bool, partly: Bool) throws {
         guard let app = all.first, app.role == "AXApplication", app.frame.width > 0, app.frame.height > 0
         else { throw Outcome.incomplete }
         self.app = app
         self.blank = blank
         self.partly = partly
+        self.spots = spots
+        self.foreign = foreign
         (parts, refs, entries) = Self.list(all, of: app)
-        glance = quick.map { Self.list($0, of: app).2 } ?? entries
+        // (The keyboard is a line without a part.)
+        let there = zip(parts, entries).map { identity($0) + $1.text } + entries.dropFirst(parts.count).map(\.text)
+        glance = Dictionary(there.map { ($0, 1) }, uniquingKeysWith: +)
+        self.own = own
     }
 
     private static func list(_ all: [Part], of app: Part) -> ([Part], [String], [Entry]) {
@@ -157,6 +182,7 @@ final class Phone {
     private let now: () -> TimeInterval
     private let pause: (TimeInterval) -> Void
     private var count = 0
+    private var last: (reading: Reading, begun: TimeInterval)?      // What the last step told.
 
     init(_ screen: PhoneScreen, now: @escaping () -> TimeInterval, pause: @escaping (TimeInterval) -> Void) {
         self.screen = screen
@@ -181,49 +207,50 @@ final class Phone {
         switch words[0] {
         case "observe":
             guard rest.isEmpty || (Int(rest) ?? 0) > 0 else { throw Outcome.arguments }
-            let reading = try read()
+            let reading = try look()
             lines = [reading.heading] + bounded(reading.entries.map(Reading.show), from: Int(rest) ?? 1, next: true) + partly(reading)
         case "find":
             let wanted = rest.split(separator: " ").map(String.init)
             guard !wanted.isEmpty else { throw Outcome.arguments }
-            let reading = try read(), found = reading.entries.map(Reading.show).filter { line in
+            let reading = try look(), found = reading.entries.map(Reading.show).filter { line in
                 wanted.allSatisfy { line.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
             }
             lines = bounded(found) + partly(reading)
             guard !found.isEmpty else { throw Outcome.notFound }
         case "tap":
-            let before = try read()
+            let before = try fresh()
             try tap(try reach(rest, in: before))
             try tell(since: before, &lines)
         case "point":
             // For what is only drawn: a point of the screen, which is also a pixel of `picture`.
             let numbers = rest.split(separator: " ").compactMap { Int($0) }
             guard numbers.count == 2, rest.split(separator: " ").count == 2 else { throw Outcome.arguments }
-            let before = try read()
+            let before = try fresh()
             let spot = CGPoint(x: numbers[0], y: numbers[1])
             guard before.app.frame.contains(spot) else { throw Outcome.offScreen }
             try tap(Target(spot: spot, size: before.app.frame.size))
             try tell(since: before, &lines)
         case "type":
-            let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            guard parts.count == 2, !parts[1].isEmpty else { throw Outcome.arguments }
-            try type(parts[1], into: parts[0], &lines)
+            // Up to the first space, or up to the end of a label in quotation marks.
+            guard let end = rest.range(of: #"^("(\\.|[^"\\])*"|[^" ]+) "#, options: .regularExpression), end.upperBound < rest.endIndex
+            else { throw Outcome.arguments }
+            try type(String(rest[end.upperBound...]), into: rest[..<end.upperBound].trimmingCharacters(in: .whitespaces), &lines)
         case "key":
             let usages: [String: UInt64] = ["Enter": 40, "Escape": 41, "Backspace": 42, "Tab": 43, "Space": 44]
             guard let usage = usages[rest] else { throw Outcome.arguments }
-            let before = try read()
+            let before = try fresh()
             try screen.press(usage: usage, shift: false)
             try tell(since: before, &lines)
         case "scroll":
-            let parts = rest.split(separator: " ").map(String.init)
+            let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
             let ways = ["down": (0.0, -1.0), "up": (0, 1), "right": (-1, 0), "left": (1, 0)]
             guard (1...2).contains(parts.count), let way = ways[parts[0]] else { throw Outcome.arguments }
-            let before = try read()
+            let before = try fresh()
             try scroll(way, over: parts.count == 2 ? try locate(parts[1], in: before).frame : nil, before)
             try tell(since: before, &lines)
         case "home":
             guard rest.isEmpty else { throw Outcome.arguments }
-            let before = try read()
+            let before = try fresh()
             try screen.home()
             try tell(since: before, &lines)
         case "open":
@@ -243,48 +270,121 @@ final class Phone {
         }
     }
 
+    // The screen before a step. When the display drew nothing since the last step was told, or a quick look tells the same,
+    // that is still it; what is at the spot is asked again in any case.
+    private func fresh() throws -> Reading {
+        screen.ready()
+        guard let last, !last.reading.partly else { return try look() }
+        // (A sheet of another process is read again in full when it drew: a quick look places its parts less exactly.)
+        if let drawn = screen.drawn(), drawn < last.begun { return last.reading }
+        let begun = now(), next = try read(quick: (last.reading.spots, last.reading.foreign))
+        guard !next.partly, next.glance == last.reading.glance, next.parts == last.reading.parts, next.own == last.reading.own else { return try look() }
+        self.last = (last.reading, begun)
+        return last.reading
+    }
+
+    private func look() throws -> Reading {
+        let begun = now(), reading = try read()
+        last = (reading, begun)
+        return reading
+    }
+
     // The app's own telling, and then whatever stands at the places it left unexplained: a web page or another part
-    // that runs in a process of its own is not in the app's tree, but answers for a point.
-    private func read(quick: Bool = false) throws -> Reading {
-        let all = try screen.parts()
+    // that runs in a process of its own is not in the app's tree, but answers for a point. So does what a bar or a row
+    // of the app holds without naming it.
+    // `quick` asks the app and then only these spots and, if `wide`, looks for large parts of other processes.
+    // `own` is what the app named a moment ago.
+    private func read(quick: (spots: [CGPoint], wide: Bool)? = nil, own: [Part]? = nil) throws -> Reading {
+        let all = try own ?? screen.parts()
         guard let app = all.first else { throw Outcome.incomplete }
         // What only holds others, or fills the screen, does not say what is at a point of it.
         let small = { (part: Part) in !containers.contains(part.role) && part.frame.height < app.frame.height / 2 }
-        let told = Set(all.map(\.key))
-        var covered = all.filter { tells($0) && small($0) }.map(\.frame), found = [String: Part](), foreign = false, bare = 0, partly = false
-        func look(_ stepX: Double, _ stepY: Double) throws {
-            let rows = Array(stride(from: app.frame.minY + stepY / 2, to: app.frame.maxY, by: stepY)), begun = now()
+        let listable = { (part: Part) in tells(part) && named(part) && (!containers.contains(part.role) || part.role == "AXGenericElement") }
+        let told = Set(all.map(\.key)), begun = now()
+        var covered = all.filter { tells($0) && small($0) }.map(\.frame), found = [String: Part](), places = [String: CGPoint](), others = Set<Int32>(), bare = 0, partly = false
+        // Gives for each spot where the control is that it found.
+        @discardableResult func look(_ spots: [CGPoint]) throws -> [CGRect?] {
+            var frames = [CGRect?](repeating: nil, count: spots.count)
+            for (place, answer) in try screen.parts(at: spots).enumerated() {
+                let spot = spots[place]
+                guard var part = answer else { bare += 1; continue }
+                // The clock and the way back to another app are iOS's own.
+                if part.pid != app.pid, spot.y <= 62, part.frame.maxY <= 62 { continue }
+                if part.pid != app.pid { others.insert(part.pid) }
+                guard listable(part) else { bare += 1; continue }
+                guard !told.contains(part.key) else { continue }
+                if part.frame.contains(spot) {
+                    frames[place] = part.frame
+                    if small(part) { covered.append(part.frame) }
+                } else {
+                    // A sheet or a widget of another process tells places within itself. It is where it answered.
+                    let answered = CGRect(x: spot.x - 1, y: spot.y - 1, width: 2, height: 2)
+                    part.frame = found[part.key]?.frame.union(answered) ?? answered
+                }
+                found[part.key] = part
+                places[part.key] = places[part.key] ?? spot
+            }
+            return frames
+        }
+        // A page names what it shows, so each of these is asked for where it says it is. False when that leaves any open.
+        func pages() throws -> Bool {
+            for pid in others {
+                guard let shown = try screen.page(of: pid) else { return false }
+                var open = shown.filter { part in
+                    let middle = CGPoint(x: part.frame.midX, y: part.frame.midY)
+                    return listable(part) && app.frame.contains(middle) && !apps.contains { $0.contains(middle) }
+                }
+                // A link over two lines may have nothing in its middle: it ends the first line and begins the second.
+                for corner in [0.5, 0.1, 0.9] where !open.isEmpty {
+                    try look(open.map { part in
+                        let frame = part.frame
+                        return CGPoint(x: frame.minX + frame.width * corner, y: frame.maxY - frame.height * corner)
+                    })
+                    open.removeAll { found[$0.key] != nil }
+                }
+                guard open.isEmpty else { return false }
+            }
+            return true
+        }
+        func across(_ area: CGRect, _ stepX: Double, _ stepY: Double) -> [[CGPoint]] {
+            stride(from: area.minY + stepY / 2, to: area.maxY, by: stepY).map { y in
+                stride(from: area.minX + stepX / 2, to: area.maxX, by: stepX).map { CGPoint(x: $0, y: y) }
+            }
+        }
+        func search(_ stepX: Double, _ stepY: Double) throws {
+            let rows = across(app.frame, stepX, stepY), begun = now()
             // Every fourth row first, then the ones between: what is large is found even where answers come slowly.
-            for y in [0, 2, 1, 3].flatMap({ first in stride(from: first, to: rows.count, by: 4).map { rows[$0] } }) {
-                if now() - begun > 3 { partly = true; return }
-                for x in stride(from: app.frame.minX + stepX / 2, to: app.frame.maxX, by: stepX) {
-                    let spot = CGPoint(x: x, y: y)
-                    if covered.contains(where: { $0.contains(spot) }) { continue }
-                    guard var part = try screen.part(at: spot) else { bare += 1; continue }
-                    // The clock and the way back to another app are iOS's own.
-                    if part.pid != app.pid, spot.y <= 62, part.frame.maxY <= 62 { continue }
-                    if part.pid != app.pid { foreign = true }
-                    guard tells(part), named(part), !containers.contains(part.role) || part.role == "AXGenericElement"
-                    else { bare += 1; continue }
-                    guard !told.contains(part.key) else { continue }
-                    if part.frame.contains(spot) {
-                        if small(part) { covered.append(part.frame) }
-                    } else {
-                        // A sheet or a widget of another process tells places within itself. It is where it answered.
-                        let answered = CGRect(x: spot.x - 1, y: spot.y - 1, width: 2, height: 2)
-                        part.frame = found[part.key]?.frame.union(answered) ?? answered
-                    }
-                    found[part.key] = part
+            for first in [0, 2, 1, 3] {
+                let spots = stride(from: first, to: rows.count, by: 4).flatMap { rows[$0] }.filter { spot in !covered.contains { $0.contains(spot) } }
+                for start in stride(from: 0, to: spots.count, by: 100) {
+                    if now() - begun > 3 { partly = true; return }
+                    try look(Array(spots[start..<min(start + 100, spots.count)]))
                 }
             }
         }
-        func listed() -> [Part] {
-            all + found.values.sorted { ($0.frame.minY, $0.frame.minX, $0.key) < ($1.frame.minY, $1.frame.minX, $1.key) }
+        // Asked everywhere but below a spot that found a control reaching down: neighbours overlap, and what lies behind
+        // them may cover the same place.
+        let areas = all.filter(\.hollow).map { $0.frame.intersection(app.frame) }.filter { !$0.isNull && $0.height < app.frame.height / 2 }
+        let apps = covered + areas
+        if let quick { try look(quick.spots) }
+        var columns = (quick != nil ? [] : areas).flatMap { area in across(area, 26, 20).first.map { $0.map { (spot: $0, end: area.maxY) } } ?? [] }
+        while !columns.isEmpty {
+            if now() - begun > 3 { partly = true; break }
+            let frames = try look(columns.map(\.spot))
+            columns = zip(columns, frames).map { column, frame in
+                (CGPoint(x: column.spot.x, y: column.spot.y + 20 * max(1, ((frame?.maxY ?? 0) - column.spot.y) / 20).rounded(.up)), column.end)
+            }.filter { $0.spot.y < $0.end }
         }
-        try look(80, 60)
-        let glance = listed(), blank = !foreign && Double(bare) > app.frame.width * app.frame.height / 80 / 60 * 0.6
-        if foreign, !quick { try look(26, 13) }
-        return try Reading(listed(), glance: glance, blank: blank, partly: partly)
+        bare = 0
+        if quick?.wide != false { try search(80, 60) }
+        func listed() -> [Part] {
+            all + found.values.sorted {     // (Whole points: what stands in one line can differ by a hair.)
+                ($0.frame.minY.rounded(), $0.frame.minX, $0.key) < ($1.frame.minY.rounded(), $1.frame.minX, $1.key)
+            }
+        }
+        let blank = others.isEmpty && Double(bare) > app.frame.width * app.frame.height / 80 / 60 * 0.6
+        if !others.isEmpty, quick == nil, try !pages() { try search(26, 13) }
+        return try Reading(listed(), own: all, spots: places.values.sorted { ($0.y, $0.x) < ($1.y, $1.x) }, foreign: !others.isEmpty, blank: blank, partly: partly)
     }
 
     private struct Target {
@@ -292,7 +392,18 @@ final class Phone {
         let size: CGSize
     }
 
+    // By its name, or by its label in quotation marks: a control with this label, or else anything with it, or else the
+    // only control whose label starts so.
     private func locate(_ ref: String, in reading: Reading) throws -> Part {
+        if ref.count > 2, ref.hasPrefix("\""), ref.hasSuffix("\"") {
+            let controls = reading.parts.filter { !containers.contains($0.role) && !["AXStaticText", "AXHeading", "AXImage"].contains($0.role) }
+            let label = { (part: Part) in quoted(part.label, limit: 500) }
+            let found = [controls.filter { label($0) == ref }, reading.parts.filter { label($0) == ref },
+                         controls.filter { label($0).hasPrefix(ref.dropLast()) }].first { !$0.isEmpty } ?? []
+            guard found.count < 2 else { throw Outcome.ambiguous }
+            guard let one = found.first else { throw Outcome.notFound }
+            return one
+        }
         let matches = reading.refs.indices.filter { reading.refs[$0] == ref }
         guard ref.count == 5 else { throw Outcome.arguments }
         guard let first = matches.first else { throw Outcome.stale }
@@ -305,7 +416,10 @@ final class Phone {
     private func reach(_ ref: String, in reading: Reading) throws -> Target {
         let part = try locate(ref, in: reading), shown = part.frame.intersection(reading.app.frame)
         guard !shown.isNull, shown.width >= 1, shown.height >= 1 else { throw Outcome.offScreen }
-        let spot = part.spot.flatMap { shown.contains($0) ? $0 : nil } ?? CGPoint(x: shown.midX, y: shown.midY)
+        var spot = part.spot.flatMap { shown.contains($0) ? $0 : nil } ?? CGPoint(x: shown.midX, y: shown.midY)
+        // The middle of a link over two lines is between its words, though iOS names it. Its last line begins at the left.
+        let last = CGPoint(x: shown.minX + 6, y: shown.maxY - 8)
+        if part.role == "AXLink", part.frame.height > 30, shown == part.frame, try screen.part(at: last)?.key == part.key { spot = last }
         guard let hit = try screen.part(at: spot) else { throw Outcome.obscured }
         // Another process's part never counts as within: it may as well lie over the control. And what holds others is
         // not touched where one of them is.
@@ -325,7 +439,8 @@ final class Phone {
         try touch(target.spot, of: target.size, turn, .end)
     }
 
-    // One drag over less than half of the area, held at its end so that nothing coasts on.
+    // One drag over most of the area that comes to rest before it ends. A finger that is lifted while it moves throws the
+    // page on, past what nobody has read; holding still after that does not help, because it sends nothing new.
     private func scroll(_ way: (Double, Double), over frame: CGRect?, _ reading: Reading) throws {
         let size = reading.app.frame.size
         // Away from the edges, where a drag belongs to iOS.
@@ -340,7 +455,7 @@ final class Phone {
         try touch(spot(0), of: size, turn, .start)
         for step in 1...20 {
             pause(0.012)
-            try touch(spot(Double(step) / 20), of: size, turn, .position)
+            try touch(spot(1 - pow(1 - Double(step) / 20, 3)), of: size, turn, .position)
         }
         for _ in 0..<6 {
             pause(0.016)
@@ -353,12 +468,14 @@ final class Phone {
     // 0 after text without letters, for a field of numbers) is typed after it and taken away again: to the app that is somebody editing, and it shows that keys arrive in this
     // field. A protected field is emptied, and after that typed into key by key; it is never read back.
     private func type(_ text: String, into ref: String, _ lines: inout [String]) throws {
-        let before = try read(), part = try locate(ref, in: before)
+        let before = try fresh(), part = try locate(ref, in: before)
         guard fields.contains(part.role), part.enabled else { throw Outcome.notEditable }
         let secret = part.subrole == "AXSecureTextField", keys = text.unicodeScalars.map(key)
         guard !secret || keys.allSatisfy({ $0 != nil }) else { throw Outcome.arguments }
         try tap(try reach(ref, in: before))
-        pause(0.5)
+        // A page does not tell when its field has the focus.
+        let touched = now()
+        while now() - touched < 0.5, try part.pid != before.app.pid || screen.again(part)?.focused != true { pause(0.02) }
         // Keys go wherever the focus is, so each one has to arrive in the field before the next is sent.
         func holds(_ check: (Part) -> Bool) throws {
             for _ in 0..<25 {
@@ -386,19 +503,27 @@ final class Phone {
         if !secret, !after.reading.parts.contains(where: { $0.key == part.key && $0.value == text }) { throw Outcome.differs }
     }
 
-    // Reads until the screen has been the same for 0.3 s. With nothing new it waits 1.5 s, and for something
-    // that is being opened until it is there and tells what it is; at most 6 s in all.
+    // Looks until the screen has been the same for 0.3 s, and reads it whole meanwhile. With nothing new it waits 1.5 s,
+    // and for something that is being opened until it is there and tells what it is; at most 6 s in all.
     private func settled(since before: Reading?, opening: Bool = false) throws -> (reading: Reading, resting: Bool) {
         let begun = now()
-        var last: Reading?, since = begun
+        var last: Reading?, whole: (reading: Reading, begun: TimeInterval)?, since = begun
+        var spots = before?.spots ?? [], wide = opening || before?.foreign != false
         while true {
-            let next = try? read(quick: true)
-            if next == nil || next?.glance != last?.glance || next?.app.key != last?.app.key { since = now() }
+            let started = now(), next = try? read(quick: (spots, wide)), known = whole?.reading ?? last
+            let moved = next == nil || next?.glance != known?.glance || next?.app.key != known?.app.key
+            if moved { (since, whole) = (now(), nil) }
             last = next ?? last
-            let same = last?.glance == before?.glance && last?.app.key == before?.app.key
-            let quiet = last != nil && now() - since >= 0.3 && (!same || now() - begun >= 1.5 && !opening) && !(opening && last?.onItsWay == true)
-            if quiet || now() - begun >= 6 { return (try read(), last != nil && now() - since >= 0.3) }
-            pause(0.1)
+            let same = last?.glance == before?.glance && last?.app.key == before?.app.key, resting = last != nil && now() - since >= 0.3
+            if let whole, resting, !same || now() - begun >= 1.5 && !opening, !(opening && whole.reading.onItsWay) {
+                self.last = whole
+                return (whole.reading, true)
+            }
+            if now() - begun >= 6 { return (try look(), resting) }
+            if moved || whole != nil { pause(0.05); continue }
+            guard let reading = try? read(own: next?.own) else { pause(0.05); continue }
+            whole = (reading, started)
+            (spots, wide) = (reading.spots, opening || reading.foreign)
         }
     }
 

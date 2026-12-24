@@ -15,8 +15,31 @@ import XPC
     @objc var name: String { get }
     @objc var state: UInt64 { get }
     @objc(lookup:error:) func lookup(_ service: String, _ error: NSErrorPointer) -> mach_port_t
+    @objc var io: AnyObject? { get }
     @objc(sendAccessibilityRequestAsync:completionQueue:completionHandler:)
     func ask(_ request: AnyObject, _ queue: DispatchQueue, _ answer: @escaping (AnyObject?) -> Void)
+}
+@objc private protocol SimPorts { @objc var ioPorts: [AnyObject] { get } }
+@objc private protocol SimPort { @objc var descriptor: AnyObject? { get } }
+@objc private protocol SimScreen {
+    @objc var screenProperties: AnyObject? { get }
+    @objc(registerScreenCallbacksWithUUID:callbackQueue:frameCallback:surfacesChangedCallback:propertiesChangedCallback:)
+    func watch(_ id: NSUUID, _ queue: DispatchQueue, _ drew: @escaping @convention(block) () -> Void,
+               _ surfaces: @escaping @convention(block) (AnyObject?, AnyObject?) -> Void, _ properties: @escaping @convention(block) (AnyObject?) -> Void)
+}
+@objc private protocol SimScreenProperties { @objc var uiOrientation: UInt32 { get } }
+@objc private protocol Question {
+    @objc var parameters: NSDictionary? { get set }
+    @objc var translation: AnyObject? { get set }
+    @objc var requestType: UInt64 { get }
+    @objc var attributeType: UInt64 { get }
+    @objc(copyWithZone:) func copied(_ zone: UnsafeMutableRawPointer?) -> Unmanaged<AnyObject>
+}
+@objc private protocol Answer { @objc var translationResponse: AnyObject? { get } }
+@objc private protocol Attributes {
+    @objc(accessibilityMultipleAttributes:) func told(_ names: [String]) -> AnyObject?
+    @objc(accessibilityAttributeValue:) func value(_ name: String) -> AnyObject?
+    @objc(accessibilityAttributeValue:forParameter:) func value(_ name: String, _ parameter: [String: Any]) -> AnyObject?
 }
 @objc private protocol Translator {
     @objc(sharedInstance) static func shared() -> AnyObject
@@ -24,6 +47,7 @@ import XPC
     @objc var bridgeTokenDelegate: AnyObject? { get set }
     @objc(frontmostApplicationWithDisplayId:bridgeDelegateToken:) func front(_ display: UInt32, _ token: String) -> AnyObject?
     @objc(objectAtPoint:displayId:bridgeDelegateToken:) func object(at spot: CGPoint, _ display: UInt32, _ token: String) -> AnyObject?
+    @objc(translationApplicationObjectForPid:) func application(_ pid: Int32) -> AnyObject?
     @objc(macPlatformElementFromTranslation:) func element(_ object: AnyObject) -> AnyObject?
 }
 @objc private protocol Translation {
@@ -35,6 +59,11 @@ import XPC
 
 private let token = "glide"
 
+private func partName(_ translation: AnyObject) -> String {
+    let translation = unsafeBitCast(translation, to: Translation.self)
+    return "\(translation.pid)/\(translation.objectID)"
+}
+
 private func loadedClass(_ name: String) throws -> AnyObject {
     guard let found = NSClassFromString(name) else { throw Outcome.noSimulators }
     return found as AnyObject
@@ -44,6 +73,9 @@ private func loadedClass(_ name: String) throws -> AnyObject {
 private final class Questions: NSObject {
     let device: SimDevice
     var unanswered = false
+    var asked = [AnyObject]()   // The questions, as the translator put them.
+    private typealias Sent = (answer: Asked<AnyObject>, done: DispatchSemaphore)
+    private var ahead = [String: Sent]()
 
     init(_ device: SimDevice) { self.device = device }
 
@@ -52,9 +84,9 @@ private final class Questions: NSObject {
             let empty = (NSClassFromString("AXPTranslatorResponse") as? NSObject.Type)?
                 .perform(NSSelectorFromString("emptyResponse"))?.takeUnretainedValue()
             guard !unanswered else { return empty }
-            let answer = Asked<AnyObject?>(), done = DispatchSemaphore(value: 0)
-            device.ask(request, .global()) { answer.value = $0; done.signal() }
-            guard done.wait(timeout: .now() + 3) == .success, let value = answer.value ?? nil else {
+            asked.append(request)
+            let (answer, done) = ahead.removeValue(forKey: Self.name(request)) ?? send(request)
+            guard done.wait(timeout: .now() + 3) == .success, let value = answer.value else {
                 unanswered = true
                 return empty
             }
@@ -62,6 +94,31 @@ private final class Questions: NSObject {
         }
         return ask
     }
+    // Two questions with the same name have the same answer: what is asked, and about which element.
+    private static func name(_ request: AnyObject) -> String {
+        let question = unsafeBitCast(request, to: Question.self)
+        return "\(question.requestType) \(question.attributeType) \(question.translation.map(partName) ?? "") \(question.parameters?.description ?? "")"
+    }
+
+    private func send(_ request: AnyObject) -> Sent {
+        let answer = Asked<AnyObject>(), done = DispatchSemaphore(value: 0)
+        device.ask(request, .global()) { answer.value = $0; done.signal() }
+        return (answer, done)
+    }
+
+    // The translator puts one question after the other. Copies of `question` about these elements are sent already, and
+    // when it comes to them their answers are on the way.
+    func sendAhead(_ question: AnyObject, about elements: [AnyObject]) {
+        for element in elements {
+            let copy = unsafeBitCast(question, to: Question.self).copied(nil).takeRetainedValue()
+            unsafeBitCast(copy, to: Question.self).translation = element
+            ahead[Self.name(copy)] = send(copy)
+        }
+    }
+
+    // Answers of an earlier reading are not used.
+    func forget() { ahead = [:] }
+
     @objc(accessibilityTranslationConvertPlatformFrameToSystem:withToken:) func frame(_ frame: CGRect, _ token: String) -> CGRect { frame }
     @objc(accessibilityTranslationRootParentWithToken:) func parent(_ token: String) -> AnyObject? { nil }
 }
@@ -90,9 +147,13 @@ final class Simulator: PhoneScreen {
     private let udid: String
     private let questions: Questions
     private let translator: Translator
-    private var connection: xpc_connection_t?
+    private var connecting: (made: Asked<Result<xpc_connection_t, Error>>, done: DispatchGroup)?
     private var elements = [String: NSObject]()
     private var known = [String: Part]()     // Of this reading, so that a page's empty space is asked about once.
+    private var everything: AnyObject?      // The question for all of an element, and the one for a spot.
+    private var spot: AnyObject?
+    private var displays = [SimScreen]()
+    private let drew = Asked<TimeInterval>()
     private static let service = "com.apple.coredevice.feature.remote.hid.digitizer"
 
     init(_ udid: String) throws {
@@ -114,6 +175,14 @@ final class Simulator: PhoneScreen {
         translator = unsafeBitCast(unsafeBitCast(try loadedClass("AXPTranslator"), to: Translator.Type.self).shared(), to: Translator.self)
         translator.supportsDelegateTokens = true
         translator.bridgeTokenDelegate = questions
+        let ports = device.io.map { unsafeBitCast($0, to: SimPorts.self).ioPorts } ?? []
+        displays = ports.compactMap { unsafeBitCast($0, to: SimPort.self).descriptor }
+            .filter { $0.responds(to: NSSelectorFromString("screenProperties")) }.map { unsafeBitCast($0, to: SimScreen.self) }
+        for display in displays {
+            display.watch(NSUUID(), DispatchQueue(label: "glide.display"), { [drew] in
+                drew.lock.withLock { drew.value = ProcessInfo.processInfo.systemUptime }
+            }, { _, _ in }, { _ in })
+        }
     }
 
     // MARK: Reading
@@ -123,33 +192,50 @@ final class Simulator: PhoneScreen {
         return translator.element(object) as? NSObject
     }
 
-    private func part(_ element: NSObject) -> Part? {
+    private static let names = ["AXRole", "AXSubrole", "AXDescription", "AXValue", "AXIdentifier", "AXEnabled", "AXSelected", "AXFocused",
+                                "AXFrame", "AXActivationPoint", "AXChildren"]
+
+    // One question for all of it.
+    private func part(_ element: NSObject, holding: ((NSObject) -> Void)? = nil) -> Part? {
         guard let object = unsafeBitCast(element, to: Translated.self).translation else { return nil }
         let translation = unsafeBitCast(object, to: Translation.self)
         translation.bridgeDelegateToken = token
+        let key = partName(object)
+        if let part = known[key] { return part }
+        questions.asked = []
+        let told = unsafeBitCast(element, to: Attributes.self).told(Self.names) as? [String: Any] ?? [:]
+        // It may put a question of its own about the role beside the one for all.
+        everything = everything ?? questions.asked.first { unsafeBitCast($0, to: Question.self).parameters?["attributes"] != nil }
         func text(_ name: String) -> String {
-            let value = element.value(forKey: name)
+            let value = told[name]
             return value as? String ?? (value as? NSAttributedString)?.string ?? (value as? NSNumber)?.stringValue ?? ""
         }
-        func flag(_ name: String) -> Bool { (element.value(forKey: name) as? NSNumber)?.boolValue ?? false }
-        let key = "\(translation.pid)/\(translation.objectID)"
-        if let part = known[key] { return part }
-        let secure = text("accessibilitySubrole") == "AXSecureTextField"
+        func flag(_ name: String) -> Bool { (told[name] as? NSNumber)?.boolValue ?? false }
+        let children = told["AXChildren"] as? [NSObject] ?? [], secure = text("AXSubrole") == "AXSecureTextField"
         elements[key] = element
-        var part = Part(key: key, pid: translation.pid, role: text("accessibilityRole"),
-                    subrole: text("accessibilitySubrole"), label: text("accessibilityLabel"),
-                    value: secure ? "" : text("accessibilityValue"), id: text("accessibilityIdentifier"),
-                    enabled: flag("accessibilityEnabled"), selected: flag("accessibilitySelected"),
-                    focused: flag("accessibilityFocused"),
-                    frame: (element.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue ?? .zero,
-                        spot: (element.value(forKey: "accessibilityActivationPoint") as? NSValue)?.pointValue)
+        var part = Part(key: key, pid: translation.pid, role: text("AXRole"), subrole: text("AXSubrole"), label: text("AXDescription"),
+                        value: secure ? "" : text("AXValue"), id: text("AXIdentifier"),
+                        enabled: flag("AXEnabled"), selected: flag("AXSelected"), focused: flag("AXFocused"),
+                        frame: (told["AXFrame"] as? NSValue)?.rectValue ?? .zero, spot: (told["AXActivationPoint"] as? NSValue)?.pointValue,
+                        leaf: children.isEmpty)
         // Written as dots, one for each.
-        if secure { part.held = text("accessibilityValue").filter { $0 == "•" }.count }
+        if secure { part.held = text("AXValue").filter { $0 == "•" }.count }
         let frame = part.frame      // One that is no place at all would not fit a number later.
         if ![frame.minX, frame.minY, frame.width, frame.height].allSatisfy({ abs($0) < 1_000_000 }) { part.frame = .zero }
         if part.spot == .zero { part.spot = nil }    // None told.
         known[key] = part
+        if let holding {
+            sendAhead(children)
+            children.reversed().forEach(holding)
+        }
         return part
+    }
+
+    private func sendAhead(_ elements: [NSObject]) {
+        guard let everything else { return }
+        var seen = Set<String>()
+        questions.sendAhead(everything, about: elements.compactMap { unsafeBitCast($0, to: Translated.self).translation }
+            .filter { known[partName($0)] == nil && seen.insert(partName($0)).inserted })
     }
 
     private func answered<T>(_ work: () throws -> T) throws -> T {
@@ -163,37 +249,88 @@ final class Simulator: PhoneScreen {
         try answered {
             guard let front = translator.front(0, token), let root = element(front) else { throw Outcome.incomplete }
             var all = [Part](), waiting = [root], seen = Set<String>()
-            elements = [:]
+            if elements.count > 5000 { elements = [:] }     // A quick look does not find again all that is known.
             known = [:]
+            questions.forget()
             while let next = waiting.popLast() {
                 guard all.count < 2000 else { throw Outcome.incomplete }
-                guard let part = part(next), seen.insert(part.key).inserted else { continue }
+                guard let part = part(next, holding: { waiting.append($0) }), seen.insert(part.key).inserted else { continue }
                 all.append(part)
-                waiting += (next.value(forKey: "accessibilityChildren") as? [NSObject] ?? []).reversed()
             }
             return all
         }
     }
 
+    // The translator puts the first question there is; the others are copies of it, sent without waiting for each other.
+    func parts(at spots: [CGPoint]) throws -> [Part?] {
+        try answered {
+            questions.forget()
+            if spot == nil {
+                questions.asked = []
+                _ = translator.object(at: .zero, 0, token)
+                spot = questions.asked.first { unsafeBitCast($0, to: Question.self).parameters?["point"] is NSValue }
+            }
+            guard let spot, let given = unsafeBitCast(spot, to: Question.self).parameters as? [String: Any] else { throw Outcome.incomplete }
+            let answers = Asked<[Int: AnyObject]>(), group = DispatchGroup()
+            answers.value = [:]
+            for (place, point) in spots.enumerated() {
+                let copy = unsafeBitCast(spot, to: Question.self).copied(nil).takeRetainedValue()
+                unsafeBitCast(copy, to: Question.self).parameters = given.merging(["point": NSValue(point: point)]) { $1 } as NSDictionary
+                group.enter()
+                device.ask(copy, .global()) { answer in
+                    answers.lock.withLock { answers.value?[place] = answer }
+                    group.leave()
+                }
+            }
+            guard group.wait(timeout: .now() + 3) == .success else { throw Outcome.incomplete }
+            let all = answers.lock.withLock { answers.value ?? [:] }
+            guard all.count == spots.count else { throw Outcome.incomplete }
+            let there = spots.indices.map { unsafeBitCast(all[$0]!, to: Answer.self).translationResponse.flatMap(element) }
+            sendAhead(there.compactMap { $0 })
+            return there.map { $0.flatMap { part($0) } }
+        }
+    }
+
     func part(at spot: CGPoint) throws -> Part? {
-        try answered { translator.object(at: spot, 0, token).flatMap(element).flatMap(part) }
+        known = [:]
+        return try parts(at: [spot])[0]
+    }
+
+    // A page is one element that names no children, but it answers what VoiceOver asks to find the next one.
+    func page(of pid: Int32) throws -> [Part]? {
+        try answered {
+            questions.forget()
+            guard let object = translator.application(pid), let root = element(object),
+                  let tops = unsafeBitCast(root, to: Attributes.self).value("AXChildren") as? [NSObject] else { return nil }
+            var shown: [NSObject]?
+            for top in tops where part(top)?.hollow == true {
+                let every: [String: Any] = ["AXSearchKey": "AXAnyTypeSearchKey", "AXDirection": "AXDirectionNext", "AXResultsLimit": 500,
+                                            "AXVisibleOnly": true, "AXImmediateDescendantsOnly": false]
+                guard let found = unsafeBitCast(top, to: Attributes.self).value("AXUIElementsForSearchPredicate", every) as? [NSObject] else { return nil }
+                shown = (shown ?? []) + found
+            }
+            guard let shown, shown.count < 500 else { return nil }
+            sendAhead(shown)
+            return shown.compactMap { part($0) }.filter(\.leaf)
+        }
     }
 
     func again(_ part: Part) throws -> Part? {
         guard let element = elements[part.key] else { return nil }
         known[part.key] = nil
+        questions.forget()
         return try answered { self.part(element) }
     }
 
     func turn() throws -> Turn {
-        let told = String(decoding: try simctl(["io", udid, "enumerate"]), as: UTF8.self)
-        // `Ambiguous` stands for a screen that is not lit. Two that are, or one turned another way, and it would be a
-        // guess where a touch lands.
-        let turns = told.components(separatedBy: "UI Orientation: ").dropFirst()
-            .map { String($0.prefix { $0 != "\n" }).trimmingCharacters(in: .whitespaces) }.filter { $0 != "Ambiguous" }
-        guard turns.count == 1, let turn = Turn(rawValue: turns[0]) else { throw Outcome.ambiguous }
+        // 0 stands for a screen that is not lit. Two that are, or one turned another way, and it would be a guess where a
+        // touch lands.
+        let turns = displays.compactMap(\.screenProperties).map { unsafeBitCast($0, to: SimScreenProperties.self).uiOrientation }.filter { $0 != 0 }
+        guard turns.count == 1, let turn = [1: Turn.portrait, 2: .upsideDown, 3: .left, 4: .right][turns[0]] else { throw Outcome.ambiguous }
         return turn
     }
+
+    func drawn() -> TimeInterval? { drew.lock.withLock { drew.value } }
 
     // MARK: Touches and keys
 
@@ -201,8 +338,22 @@ final class Simulator: PhoneScreen {
     private typealias FromEndpoint = @convention(c) (xpc_object_t) -> Unmanaged<AnyObject>?
     private typealias Enable = @convention(c) (xpc_connection_t) -> Void
 
+    // Connecting takes a while, and the screen can be read meanwhile.
+    func ready() {
+        guard connecting == nil else { return }
+        let made = Asked<Result<xpc_connection_t, Error>>(), done = DispatchGroup()
+        connecting = (made, done)
+        DispatchQueue.global().async(group: done) { made.value = Result { try self.connect() } }
+    }
+
     private func connected() throws -> xpc_connection_t {
-        if let connection { return connection }
+        ready()
+        connecting?.done.wait()
+        guard let made = connecting?.made.value else { throw Outcome.incomplete }
+        return try made.get()
+    }
+
+    private func connect() throws -> xpc_connection_t {
         let here = dlopen(nil, RTLD_NOW)
         guard let port = dlsym(here, "xpc_endpoint_create_mach_port_4sim"),
               let endpoint = dlsym(here, "xpc_connection_create_from_endpoint"),
@@ -226,7 +377,6 @@ final class Simulator: PhoneScreen {
             throw Outcome.incomplete
         }
         Thread.sleep(forTimeInterval: 0.2)
-        connection = made
         return made
     }
 

@@ -60,12 +60,14 @@ private struct Chrome {
 
     // The session's re-check: the instance validated at the start must still be running, at the same path and with
     // the same signature. Other processes with Chrome's bundle id are not looked at.
-    func stillRunning() throws {
-        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
-        _ = try Chrome.genuine(validatedInstance(among: candidates, matches))
+    func stillRunning() throws { _ = try Chrome.genuine(instance()) }
+
+    // The same instance among the running applications. Its signature is still to be checked (`genuine`).
+    func instance() throws -> NSRunningApplication {
+        try validatedInstance(among: NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome"), matches)
     }
 
-    private static func genuine(_ app: NSRunningApplication) throws -> Chrome {
+    static func genuine(_ app: NSRunningApplication) throws -> Chrome {
         guard !app.isTerminated, let launch = app.launchDate, let bundle = app.bundleURL?.resolvingSymlinksInPath(),
               bundle.path == "/Applications/Google Chrome.app" else { throw Outcome.identity }
         let flags = SecCSFlags()
@@ -301,13 +303,33 @@ private func runSession(kept: Kept?, inbox: Inbox, stop: Stop) throws {
     // A stop that comes while Chrome still waits for the owner's Allow ends that wait.
     stop.cancels { socket.stop() }
     let pictures = Pictures(parent: home + "/Library/Application Support")
+    // The lookup is the main loop's. The signature, which takes longer, is checked on the thread that asks, so that other
+    // questions to the main loop need not wait for it.
+    let check: () throws -> ProcessIdentity = {
+        try briefly {
+            guard let still = onMainLoop({ Result { try chrome.instance() } }) else { throw Outcome.identity }
+            _ = try Chrome.genuine(still.get())
+        }
+        return identity
+    }
     let desk = Desk(
-        identity: {
-            try briefly {
-                guard let still = onMainLoop({ Result { try chrome.stillRunning() } }) else { throw Outcome.identity }
-                try still.get()
+        identity: check,
+        start: {
+            let done = DispatchSemaphore(value: 0), found = Asked<ProcessIdentity>()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let same = try? check()
+                found.lock.lock()
+                found.value = same
+                found.lock.unlock()
+                done.signal()
             }
-            return identity
+            return {
+                done.wait()
+                found.lock.lock()
+                defer { found.lock.unlock() }
+                guard let same = found.value else { throw Outcome.identity }
+                return same
+            }
         },
         front: {
             onMainLoop { () -> pid_t? in
