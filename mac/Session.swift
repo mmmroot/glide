@@ -1295,7 +1295,7 @@ final class Session {
             do {
                 try check(handle, all)
                 return all
-            } catch Outcome.incomplete where desk.now() < end { desk.pause(0.02) }
+            } catch Outcome.incomplete where desk.now() < end { try pause(0.02) }
         }
     }
 

@@ -1210,13 +1210,15 @@ func sessionChecks() throws {
     let reads: Set = ["Target.getTargets", "Accessibility.getFullAXTree", "Accessibility.getPartialAXTree", "DOM.describeNode", "DOM.getContentQuads",
                       "DOM.getNodeForLocation", "Page.getLayoutMetrics", "DOM.getFrameOwner", "DOM.getBoxModel"]
     expect(Set(Method.allCases.filter(\.reads).map(\.rawValue)) == reads)
-    for command in ["click h1 1", "click h1 3", "click h1 9", "type h1 2 x", "type h1 5 x", "key h1 Enter", "key h1 F9", "observe h1", "find h1 Add", "wait h1 Add",
+    for command in ["click h1 1", "click h1 3", "click h1 9", "type h1 2 x", "type h1 5 x", "key h1 Enter", "key h1 F9", "observe h1", "find h1 Add", "wait h1 Add", "wait h1 Missing",
                     "changes h1", "picture h1", "picture h1 anyway", "point h1 10 10", "hover h1 1", "drag h1 1 3", "read h1 1", "script h1 1",
                     "upload h1 1 /missing", "open https://example.com/x", "hold https://example.com/app", "close h1", "nonsense", "quit"] {
-        for event in ["", "Page.javascriptDialogOpening", "Page.fileChooserOpened"] {
+        for event in ["", "Page.javascriptDialogOpening", "Page.fileChooserOpened", "unreadable", "no address"] {
             let (browser, seat, session) = pictured()
             seat.running = false
-            if !event.isEmpty {
+            if event == "unreadable" { browser.fail = ["Accessibility.getFullAXTree"] }
+            if event == "no address" { browser.pages["T1"]?.url = "" }
+            if event.hasPrefix("Page.") {
                 for method in reads { browser.events[method] = [["method": event, "sessionId": "s-T1", "params": ["type": "alert"]]] }
             }
             let start = browser.sent.count
