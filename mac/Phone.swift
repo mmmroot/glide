@@ -126,7 +126,9 @@ struct Reading {
     let refs: [String]
     let entries: [Entry]
     let own: [Part]         // What the app itself names, everything of it.
-    let glance: Set<Entry>  // The same without the order, in which neighbours can change places by a hair.
+    // How often each text is there. Without the order, in which neighbours can change places by a hair, and the names: those
+    // of look-alikes follow from their place, which a quick look at another process's sheet tells less exactly.
+    let glance: [String: Int]
     let spots: [CGPoint]    // Where a quick look asks,
     let foreign: Bool       // and whether it also looks for parts of other processes, because there are some.
     let partly: Bool        // Not every point was asked: the answers came too slowly.
@@ -141,7 +143,7 @@ struct Reading {
         self.spots = spots
         self.foreign = foreign
         (parts, refs, entries) = Self.list(all, of: app)
-        glance = Set(entries)
+        glance = Dictionary(entries.map { ($0.text, 1) }, uniquingKeysWith: +)
         self.own = own
     }
 

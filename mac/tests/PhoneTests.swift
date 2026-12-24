@@ -190,6 +190,14 @@ enum PhoneTests {
         expect(one.run("tap \(ref("More", one))").ok, "one of them is touched")
         let there = fake.touches.first.map { CGPoint(x: $0.0.x * 400, y: $0.0.y * 800) } ?? .zero
         expect(CGRect(x: 230, y: 530, width: 60, height: 60).contains(there), "where it is: \(there)")
+        // Look-alikes in it: the quick looks place them less exactly, and it still counts as at rest.
+        fake.sheet!.1 += [part(3, "AXButton", "Delete", 20, 140, 80, 100, pid: 3), part(4, "AXButton", "Delete", 220, 140, 80, 100, pid: 3)]
+        _ = one.run("observe")
+        fake.onTouch = { _ in fake.sheet!.1[0].label = "Copied" }
+        let calm = one.run("tap \"More\"").lines
+        expect(calm.contains { $0.contains("Copied") } && !calm.contains("STILL_CHANGING"), "a sheet with look-alikes: \(calm)")
+        fake.onTouch = { _ in }
+        fake.sheet!.1.removeLast(2)
         fake.sheet!.0.origin = CGPoint(x: -50, y: 350)
         expect(last("tap \(ref("dismiss", one))", one) == "OBSCURED", "what holds others is not touched where one of them is")
         fake.sheet = nil
