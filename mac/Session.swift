@@ -1276,11 +1276,12 @@ final class Session {
     // One node and everything above it, as the whole tree tells them (compared on Chrome 159). On a long page this takes
     // 7 ms and the whole tree 100.
     private func branch(_ handle: Handle, _ backend: Int) throws -> [Fields] {
+        let reply: Fields
         do {
-            guard let nodes = try link.call(.branch, ["backendNodeId": backend, "fetchRelatives": true], on: handle.channel, until: deadline)["nodes"]
-                as? [Fields] else { throw Outcome.incomplete }
-            return nodes
+            reply = try link.call(.branch, ["backendNodeId": backend, "fetchRelatives": true], on: handle.channel, until: deadline)
         } catch Outcome.incomplete where desk.now() < deadline { throw Outcome.stale }  // Chrome no longer knows the node.
+        guard let nodes = reply["nodes"] as? [Fields] else { throw Outcome.incomplete }
+        return nodes
     }
 
     private func sight(_ handle: Handle) throws -> Sight {
@@ -1685,7 +1686,7 @@ final class Session {
     // closes and what stood below moves up, a link gets another target, a window opens. So whoever presses checks
     // everything again after this, not a part of it.
     private func approach(_ handle: Handle, _ place: Spot) throws {
-        try scripted(handle) { try self.mouse(handle, "mouseMoved", place.x, place.y) }.get()
+        try scripted(handle, waiting: false) { try self.mouse(handle, "mouseMoved", place.x, place.y) }.get()
     }
 
     private func press(_ handle: Handle, at place: Spot, _ ready: () -> Void = {}) throws {
@@ -1771,8 +1772,8 @@ final class Session {
     // One exchange that runs page script before the input (scrolling, focusing). The tab is proved as the last
     // exchange before it, and whether or not it succeeds, the window check and the proof follow at once, before
     // anything else is read or sent.
-    private func scripted<T>(_ handle: Handle, _ exchange: () throws -> T) throws -> Result<T, Error> {
-        _ = try prove(handle)
+    private func scripted<T>(_ handle: Handle, waiting: Bool = true, _ exchange: () throws -> T) throws -> Result<T, Error> {
+        _ = try prove(handle, waiting: waiting)
         let result = Result { try exchange() }
         watch(handle)
         if case .failure(let error) = result, (error as? Outcome) == .identity { throw error }

@@ -41,6 +41,7 @@ final class Browser: Wire {
     // What the function called on an option answers, and boxes of single nodes where they differ from `quads`.
     var called: Fields = ["result": ["type": "string", "value": "chosen"]]
     var boxes = [Int: [[Double]]]()
+    var oddBranch = false
 
     private func push(_ object: Fields) {
         queue.append(String(data: try! JSONSerialization.data(withJSONObject: object), encoding: .utf8)!)
@@ -97,7 +98,7 @@ final class Browser: Wire {
                 found.append(node)
                 next = (node["parentId"] as? String).flatMap { parent in page.nodes.first { $0["nodeId"] as? String == parent } }
             }
-            result["nodes"] = found
+            result["nodes"] = oddBranch ? "none" : found
         case "Page.captureScreenshot": if let shot { result["data"] = shot }
         case "Runtime.evaluate": result = page.answer
         case "DOM.describeNode":
@@ -1496,6 +1497,12 @@ func gestureChecks() throws {
             expect(session.run(command) == ["DONE 3 STALE"] && browser.count("Input.dispatch") == 0 && given(browser).isEmpty)
         }
     }
+    // An answer that makes no sense says nothing about the control.
+    do {
+        let (browser, _, session) = form()
+        browser.oddBranch = true
+        expect(session.run("click h1 6") == ["DONE 3 INCOMPLETE"] && browser.count("Input.") == 0)
+    }
     // Where a drag ends counts as much as where it begins.
     do {
         let (browser, _, session) = form()
@@ -1504,7 +1511,10 @@ func gestureChecks() throws {
     }
     // An address that goes away after the last check means a new page: nothing waits for that one to press or type blindly.
     for (command, method, times, inputs) in [("click h1 6", "DOM.getNodeForLocation", 2, 1), ("drag h1 6 7", "DOM.getNodeForLocation", 4, 1),
-                                             ("point h1 10 10", "DOM.getNodeForLocation", 2, 1), ("type h1 2 text", "DOM.describeNode", 2, 0)] {
+                                             ("point h1 10 10", "DOM.getNodeForLocation", 2, 1), ("type h1 2 text", "DOM.describeNode", 2, 0),
+                                             // Nor does the pointer go to a place of the old page.
+                                             ("click h1 6", "DOM.getNodeForLocation", 1, 0), ("drag h1 6 7", "DOM.getNodeForLocation", 2, 0),
+                                             ("point h1 10 10", "DOM.getNodeForLocation", 1, 0)] {
         let (browser, seat, session) = command.hasPrefix("point") ? pictured() : command.hasPrefix("type") ? held() : form()
         if command.hasPrefix("point") { expect(session.run("picture h1").last?.hasSuffix(" OK") == true) }
         var count = 0
