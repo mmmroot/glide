@@ -134,6 +134,15 @@ enum PhoneTests {
         fake.listed = "qwertyuiopasdfghjklzxcvbnm".enumerated().map { part(100 + $0, "AXButton", String($1), Double($0 % 10) * 40, 600 + Double($0 / 10) * 50, 38, 45) }
             + [part(200, "AXButton", "shift", 0, 700, 38, 45, id: "shift")]
         expect(one.run("observe").lines.dropFirst().first == "keyboard", "a keyboard is one line")
+        let letters = fake.listed
+        fake.listed.append(part(300, "AXButton", "Done", 0, 100))
+        fake.onTouch = { _ in fake.listed.removeAll { $0.label != "Done" } }
+        var begun = fake.clock
+        expect(one.run("tap \"Done\"").lines.first == "- keyboard" && fake.clock - begun < 1.4, "it went away, and nothing else")
+        fake.onTouch = { _ in fake.listed += letters }
+        begun = fake.clock
+        expect(one.run("tap \"Done\"").lines.first == "+ keyboard" && fake.clock - begun < 1.4, "and came back")
+        fake.onTouch = { _ in }
         fake.listed = (0..<10).map { part(100 + $0, "AXButton", String($0), Double($0 % 3) * 100, 400 + Double($0 / 3) * 60) }
         expect(one.run("observe").lines.count == 12, "a number pad is told")
 
@@ -203,7 +212,8 @@ enum PhoneTests {
         fake.onTouch = { _ in fake.sheet!.1[0].label = "Copied" }
         let calm = one.run("tap \"More\"").lines
         fake.onTouch = { _ in fake.sheet!.1.removeLast() }
-        let begun = fake.clock, fewer = one.run("tap \"More\"").lines
+        begun = fake.clock
+        let fewer = one.run("tap \"More\"").lines
         expect(fake.clock - begun < 1.4, "a change like any other, not waited for: \(fake.clock - begun)")
         expect(fewer.contains { $0.hasPrefix("- ") && $0.contains("Delete") } && !fewer.contains("STILL_CHANGING"), "one look-alike less: \(fewer)")
         fake.sheet!.1.append(part(4, "AXButton", "Delete", 220, 140, 80, 100, pid: 3))

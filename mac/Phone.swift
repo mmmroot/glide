@@ -147,7 +147,9 @@ struct Reading {
         self.spots = spots
         self.foreign = foreign
         (parts, refs, entries) = Self.list(all, of: app)
-        glance = Dictionary(zip(parts, entries).map { (identity($0) + $1.text, 1) }, uniquingKeysWith: +)
+        // (The keyboard is a line without a part.)
+        let there = zip(parts, entries).map { identity($0) + $1.text } + entries.dropFirst(parts.count).map(\.text)
+        glance = Dictionary(there.map { ($0, 1) }, uniquingKeysWith: +)
         self.own = own
     }
 
@@ -273,9 +275,10 @@ final class Phone {
     private func fresh() throws -> Reading {
         screen.ready()
         guard let last, !last.reading.partly else { return try look() }
+        // (A sheet of another process is read again in full when it drew: a quick look places its parts less exactly.)
         if let drawn = screen.drawn(), drawn < last.begun { return last.reading }
         let begun = now(), next = try read(quick: (last.reading.spots, last.reading.foreign))
-        guard !next.partly, next.parts == last.reading.parts, next.own == last.reading.own else { return try look() }
+        guard !next.partly, next.glance == last.reading.glance, next.parts == last.reading.parts, next.own == last.reading.own else { return try look() }
         self.last = (last.reading, begun)
         return last.reading
     }
