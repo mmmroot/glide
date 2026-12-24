@@ -105,10 +105,14 @@ private func withoutKeyboard(_ parts: [Part]) -> (parts: [Part], keyboard: Bool)
     return (parts.filter { !(letter($0) && area.contains($0.frame)) && !($0.role == "AXButton" && keys.contains($0.id)) }, true)
 }
 
+private func identity(_ part: Part) -> String {
+    [String(part.pid), part.role, part.subrole, part.label, part.id].map { "\($0.utf8.count):\($0)" }.joined()
+}
+
 // Five letters or digits that follow from what the control is: its process, role, name and identifier. Controls that
 // share all of these also count their place, so one that moved is gone rather than mistaken for its neighbour.
 private func shortNames(_ parts: [Part]) -> [String] {
-    let plain = parts.map { [String($0.pid), $0.role, $0.subrole, $0.label, $0.id].map { "\($0.utf8.count):\($0)" }.joined() }
+    let plain = parts.map(identity)
     let count = Dictionary(plain.map { ($0, 1) }, uniquingKeysWith: +)
     return zip(parts, plain).map { part, name in
         let frame = part.frame
@@ -126,8 +130,8 @@ struct Reading {
     let refs: [String]
     let entries: [Entry]
     let own: [Part]         // What the app itself names, everything of it.
-    // How often each text is there. Without the order, in which neighbours can change places by a hair, and the names: those
-    // of look-alikes follow from their place, which a quick look at another process's sheet tells less exactly.
+    // What is there and how often, to see whether the screen moves. Without the order, in which neighbours can change
+    // places by a hair, and without the place, which a quick look at another process's sheet tells less exactly.
     let glance: [String: Int]
     let spots: [CGPoint]    // Where a quick look asks,
     let foreign: Bool       // and whether it also looks for parts of other processes, because there are some.
@@ -143,7 +147,7 @@ struct Reading {
         self.spots = spots
         self.foreign = foreign
         (parts, refs, entries) = Self.list(all, of: app)
-        glance = Dictionary(entries.map { ($0.text, 1) }, uniquingKeysWith: +)
+        glance = Dictionary(zip(parts, entries).map { (identity($0) + $1.text, 1) }, uniquingKeysWith: +)
         self.own = own
     }
 
@@ -271,7 +275,7 @@ final class Phone {
         guard let last, !last.reading.partly else { return try look() }
         if let drawn = screen.drawn(), drawn < last.begun { return last.reading }
         let begun = now(), next = try read(quick: (last.reading.spots, last.reading.foreign))
-        guard !next.partly, next.glance == last.reading.glance, next.own == last.reading.own else { return try look() }
+        guard !next.partly, next.parts == last.reading.parts, next.own == last.reading.own else { return try look() }
         self.last = (last.reading, begun)
         return last.reading
     }

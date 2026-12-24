@@ -177,6 +177,13 @@ enum PhoneTests {
         let changes = one.run("tap \"Next\"").lines
         expect(changes.contains { $0.contains("- ") && $0.contains("\"4\"") } && !changes.contains { $0.contains("\"3\"") }, "told since the step, not since before it: \(changes)")
         fake.onTouch = { _ in }
+        // Another one that says the same in the same place is not the one that was named.
+        let next = ref("Next", one)
+        fake.clock += 1
+        fake.drew = fake.clock
+        fake.over[2] = part(8, "AXLink", "Next", 30, 320, 60, 20, id: "step-2", pid: 2)
+        fake.touches = []
+        expect(last("tap \(next)", one) == "STALE" && fake.touches.isEmpty, "a control of a page that took the place of one like it")
         fake.drew = nil
         fake.pages = [:]
         // A sheet of another process tells places within itself and lies over an area that fills the screen.
@@ -195,6 +202,11 @@ enum PhoneTests {
         _ = one.run("observe")
         fake.onTouch = { _ in fake.sheet!.1[0].label = "Copied" }
         let calm = one.run("tap \"More\"").lines
+        fake.onTouch = { _ in fake.sheet!.1.removeLast() }
+        let begun = fake.clock, fewer = one.run("tap \"More\"").lines
+        expect(fake.clock - begun < 1.4, "a change like any other, not waited for: \(fake.clock - begun)")
+        expect(fewer.contains { $0.hasPrefix("- ") && $0.contains("Delete") } && !fewer.contains("STILL_CHANGING"), "one look-alike less: \(fewer)")
+        fake.sheet!.1.append(part(4, "AXButton", "Delete", 220, 140, 80, 100, pid: 3))
         expect(calm.contains { $0.contains("Copied") } && !calm.contains("STILL_CHANGING"), "a sheet with look-alikes: \(calm)")
         fake.onTouch = { _ in }
         fake.sheet!.1.removeLast(2)
@@ -497,6 +509,15 @@ enum PhoneTests {
         fake.clock += 1
         fake.drew = fake.clock
         expect(one.run("tap \"Pay\"").ok, "an element that took the place of one like it")
+        // A bar without a name came: what it holds is found before the step.
+        var bar = part(30, "AXGroup", "", 0, 640, 400, 60)
+        bar.leaf = true
+        fake.listed.append(bar)
+        fake.over = [part(31, "AXButton", "Tiny", 207, 662, 20, 20)]
+        fake.clock += 1
+        fake.drew = fake.clock
+        expect(one.run("tap \"Tiny\"").ok, "a bar that came since the last look")
+        fake.listed.removeLast()
         // A quick look that did not get round proves nothing.
         fake.over = [part(1, "AXButton", "Send", 100, 600, 200, 50, pid: 2)]
         _ = one.run("observe")
