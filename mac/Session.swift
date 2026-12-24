@@ -204,9 +204,10 @@ final class Link {
     var managed = Set<String>()
     var notes = [String]()
     var leaving: String?
-    // The channel on which a running `upload` or `drag` expects a file chooser or a drag, and the first of each that
+    // The channels on which a running `upload` expects a file chooser and a running `drag` a drag, and the first that
     // Chrome reported there since. Nothing of it outlives the command.
-    var expecting: String? { didSet { (chooser, dragged) = (nil, nil) } }
+    var expectingChooser: String? { didSet { chooser = nil } }
+    var expectingDrag: String? { didSet { dragged = nil } }
     private(set) var chooser: Fields?
     private(set) var dragged: Fields?
     // Set when the wire says the connection is closed. From then on nothing is sent, and every call fails the same
@@ -259,8 +260,8 @@ final class Link {
                 _ = try post(.dialog, ["accept": accept], from, deadline)
                 if !accept { notes.append("DIALOG_DISMISSED") }
             } else if event == "Page.fileChooserOpened" {
-                if from == expecting, chooser == nil { chooser = reply["params"] as? Fields ?? [:] } else { notes.append("FILE_PICKER_BLOCKED") }
-            } else if event == "Input.dragIntercepted", from == expecting, dragged == nil,
+                if from == expectingChooser, chooser == nil { chooser = reply["params"] as? Fields ?? [:] } else { notes.append("FILE_PICKER_BLOCKED") }
+            } else if event == "Input.dragIntercepted", from == expectingDrag, dragged == nil,
                       let data = (reply["params"] as? Fields)?["data"] as? Fields,
                       let items = data["items"] as? [Fields], let mask = data["dragOperationsMask"] as? Int {
                 // Files the page may have put into it are left out.
@@ -906,7 +907,7 @@ final class Session {
             do {
                 let found = try find(fields)
                 if !found.isEmpty { return bounded(found) }
-            } catch Outcome.incomplete where !link.closed && desk.now() < end {}
+            } catch Outcome.incomplete where !link.closed && desk.now() + 0.5 <= end {}
             guard desk.now() + 0.5 <= end else { throw Outcome.notFound }
             desk.pause(0.5)
         }
@@ -1370,8 +1371,8 @@ final class Session {
                   handles.count < 8 else { throw Outcome.opensTab }
             return ["OPENED h\(try create(address, handle.origin))"]
         }
-        let (x, y) = try aim(handle, element)
-        return try strike(handle, x, y)
+        try strike(handle, element)
+        return ["CLICKED"]
     }
 
     // Chooses the option of a drop-down. False when the element is neither one nor a drop-down itself.
@@ -1450,9 +1451,18 @@ final class Session {
         return nil
     }
 
+    // A place for the pointer: in the window, and in the page for the hit test; the part of the page the window showed;
+    // and the nodes that may be hit there.
+    private struct Aim {
+        let x, y: Double
+        let spot: Fields
+        let sight: Sight
+        let nodes: Set<Int>
+    }
+
     // The middle of an element, once it is certain that the pointer meets the element there. `pressing` is false when
     // the pointer only goes there.
-    private func aim(_ handle: Handle, _ element: Element, pressing: Bool = true) throws -> (Double, Double) {
+    private func aim(_ handle: Handle, _ element: Element, pressing: Bool = true) throws -> Aim {
         let quads = try link.call(.quads, ["backendNodeId": element.backend], on: handle.channel, until: deadline)["quads"]
         let sight = try sight(handle)
         guard let quad = (quads as? [[Double]])?.first, quad.count == 8, quad.allSatisfy(\.isFinite) else { throw Outcome.obscured }
@@ -1472,14 +1482,14 @@ final class Session {
             guard !within.menus.contains(top) else { throw Outcome.chooseOption }
         }
         try uncovered(handle, sight, x, y)
-        return (x, y)
+        return Aim(x: x, y: y, spot: spot, sight: sight, nodes: pressing ? within.inside.subtracting(within.opens).subtracting(within.menus) : within.inside)
     }
 
     private func hover(_ token: String, _ index: String) throws -> [String] {
         let (_, handle) = try held(token)
         begin()
-        let (x, y) = try aim(handle, try reach(handle, index).0, pressing: false)
-        try send(handle) { try self.mouse(handle, "mouseMoved", x, y) }
+        let place = try aim(handle, try reach(handle, index).0, pressing: false)
+        try send(handle) { try self.mouse(handle, "mouseMoved", place.x, place.y) }
         return ["HOVERED"]
     }
 
@@ -1501,29 +1511,29 @@ final class Session {
         guard try self.sight(handle) == sight else { throw Outcome.stale }
         let (start, end) = (places[0], places[1])
         defer {
-            link.expecting = nil
+            link.expectingDrag = nil
             if !over {
                 _ = try? link.call(.interceptDrags, ["enabled": false], on: handle.channel, until: max(deadline, desk.now() + 2))
             }
         }
         _ = try link.call(.interceptDrags, ["enabled": true], on: handle.channel, until: deadline)
         try send(handle) {
-            self.link.expecting = handle.channel
-            try self.mouse(handle, "mouseMoved", start.0, start.1)
+            self.link.expectingDrag = handle.channel
+            guard try self.point(handle, at: start) else { throw Outcome.obscured }
             let moved = Result {
-                try self.mouse(handle, "mousePressed", start.0, start.1, held: true)
+                try self.mouse(handle, "mousePressed", start.x, start.y, held: true)
                 for step in 1...5 {
                     let part = Double(step) / 5
-                    try self.mouse(handle, "mouseMoved", start.0 + (end.0 - start.0) * part, start.1 + (end.1 - start.1) * part, held: true)
+                    try self.mouse(handle, "mouseMoved", start.x + (end.x - start.x) * part, start.y + (end.y - start.y) * part, held: true)
                 }
                 guard let data = self.link.dragged else { return }
                 for kind in ["dragEnter", "dragOver", "drop"] {
-                    _ = try self.link.call(.drag, ["type": kind, "x": end.0, "y": end.1, "data": data], on: handle.channel, until: self.deadline)
+                    _ = try self.link.call(.drag, ["type": kind, "x": end.x, "y": end.y, "data": data], on: handle.channel, until: self.deadline)
                 }
             }
             // The button must not stay down in the page, whatever went wrong and also when the time is up.
             self.deadline = max(self.deadline, self.desk.now() + 2)
-            let released = Result { try self.mouse(handle, "mouseReleased", end.0, end.1) }
+            let released = Result { try self.mouse(handle, "mouseReleased", end.x, end.y) }
             try moved.get()
             try released.get()
         }
@@ -1551,23 +1561,22 @@ final class Session {
         }
         let (element, control, nodes) = try reach(handle, index)
         guard try opening(control, nodes, handle) == nil else { throw Outcome.opensTab }
-        let (x, y) = try aim(handle, element)
-        // Only a chooser that opens from here on is this command's.
-        link.expecting = handle.channel
         var filled = false
         defer {
             if link.chooser != nil, !filled { link.notes.append("FILE_PICKER_BLOCKED") }
-            link.expecting = nil
+            link.expectingChooser = nil
         }
-        _ = try strike(handle, x, y)
+        // Only a chooser that opens once the pointer is there is this command's.
+        try strike(handle, element) { self.link.expectingChooser = handle.channel }
         let end = desk.now() + 2
         while link.chooser == nil, desk.now() < end {
             desk.pause(0.05)
             _ = try prove(handle)
         }
         guard let chooser = link.chooser else { throw Outcome.noFileField }
-        // It can be a field of another document in the same process, perhaps another site's.
+        // It can be a field of another document in the same process, perhaps another site's, or of the page the click led to.
         guard chooser["frameId"] as? String == handle.target else { throw Outcome.inFrame }
+        guard let page = root(nodes), root(try tree(handle)) == page else { throw Outcome.stale }
         guard let field = chooser["backendNodeId"] as? Int else { throw Outcome.noFileField }
         let reply = try fill(field)
         filled = true
@@ -1631,7 +1640,8 @@ final class Session {
             current = next
         }
         try uncovered(handle, sight, across, downward)
-        return try strike(handle, across, downward)
+        guard try strike(handle, at: Aim(x: across, y: downward, spot: spot, sight: sight, nodes: [backend])) else { throw Outcome.stale }
+        return ["CLICKED"]
     }
 
     // `held` is for what happens while the button is down in a drag.
@@ -1642,9 +1652,33 @@ final class Session {
         _ = try link.call(.mouse, event, on: handle.channel, until: deadline)
     }
 
-    private func strike(_ handle: Handle, _ x: Double, _ y: Double) throws -> [String] {
-        try send(handle) { for kind in ["mouseMoved", "mousePressed", "mouseReleased"] { try self.mouse(handle, kind, x, y) } }
-        return ["CLICKED"]
+    // Moves the pointer to a place and answers whether the page still shows the same there. The page can react to the
+    // pointer before anything is pressed: a menu that was open under it closes, and what stood below moves up.
+    private func point(_ handle: Handle, at place: Aim) throws -> Bool {
+        try mouse(handle, "mouseMoved", place.x, place.y)
+        guard try sight(handle) == place.sight,
+              let hit = try? link.call(.hit, place.spot, on: handle.channel, until: deadline), hit["frameId"] as? String == handle.target,
+              let top = hit["backendNodeId"] as? Int, place.nodes.contains(top) else { return false }
+        try uncovered(handle, place.sight, place.x, place.y)
+        return true
+    }
+
+    // One click. False, and nothing pressed, when the page moved something else under the pointer.
+    private func strike(_ handle: Handle, at place: Aim, _ ready: () -> Void = {}) throws -> Bool {
+        var still = false
+        try send(handle) {
+            still = try self.point(handle, at: place)
+            guard still else { return }
+            ready()
+            for kind in ["mousePressed", "mouseReleased"] { try self.mouse(handle, kind, place.x, place.y) }
+        }
+        return still
+    }
+
+    // The same on an element, which is looked for again when it moved. The pointer is near it by then.
+    private func strike(_ handle: Handle, _ element: Element, _ ready: () -> Void = {}) throws {
+        for _ in 0..<3 where try strike(handle, at: try aim(handle, element), ready) { return }
+        throw Outcome.obscured
     }
 
     private func type(_ token: String, _ index: String, _ value: String) throws -> [String] {

@@ -142,16 +142,17 @@ def forms():
     for name in ('Never', 'Much later', 'Bolt'):
         step('click', name, want='NOT_EDITABLE')
     step('click', 'Month', want='CHOOSE_OPTION')
-    with tempfile.NamedTemporaryFile('w', prefix='glide ', suffix=' file.txt') as file:
-        file.write('hello')
-        file.flush()
+    with tempfile.NamedTemporaryFile('w', prefix='glide ', suffix=' file.txt') as file, tempfile.NamedTemporaryFile('w') as other:
+        for each, words in ((file, 'hello'), (other, 'again')):
+            each.write(words)
+            each.flush()
         step('upload', 'Direct', want='got 5 file direct hello true', rest=' ' + file.name)
         step('upload', 'Choose later', want='got 6 file behind hello true', rest=' ' + file.name)
-        file.write(' again')
-        file.flush()
-        step('upload', 'Choose a picture', want='got 7 file behind hello again true', rest=' ' + file.name)
+        # (Another one: Chrome does not tell the page when a field gets the file it already has.)
+        step('upload', 'Choose a picture', want='got 7 file behind again true', rest=' ' + other.name)
         step('upload', 'No file', want='NO_FILE_FIELD', rest=' ' + file.name)
-        step('upload', 'Direct', want='PROTECTED_FILE', rest=' ' + os.path.expanduser('~/.zshrc'))
+        with tempfile.NamedTemporaryFile(prefix='.glide-') as hidden:
+            step('upload', 'Direct', want='PROTECTED_FILE', rest=' ' + hidden.name)
     step('drag', 'Handle', 'Bin', want='handle true')
     step('drag', 'Card', 'Bin', want='the card true')
     step('drag', 'Card', 'Far away', want='OBSCURED')

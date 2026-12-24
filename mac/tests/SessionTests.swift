@@ -547,8 +547,8 @@ func sessionChecks() throws {
         expect(browser.names(from: start) == [
             "Target.getTargets", "DOM.scrollIntoViewIfNeeded", "Target.getTargets", "Accessibility.getFullAXTree",
             "DOM.describeNode", "DOM.describeNode", "DOM.getContentQuads", "Page.getLayoutMetrics", "DOM.describeNode",
-            "DOM.getNodeForLocation", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+            "DOM.getNodeForLocation", "Target.getTargets", "Input.dispatchMouseEvent", "Page.getLayoutMetrics", "DOM.getNodeForLocation",
+            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
         // The reply does not wait for a window: no time passes.
         expect(seat.clock == 0)
         let mouse = browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }
@@ -565,7 +565,7 @@ func sessionChecks() throws {
         expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"])
         // They are the same spot, also when the page is scrolled by a fraction of a pixel.
         expect(browser.last("DOM.getNodeForLocation")?["x"] as? Int == 30 && browser.last("DOM.getNodeForLocation")?["y"] as? Int == 2521)
-        expect(browser.sent.suffix(4).prefix(3).allSatisfy { $0.params["x"] as? Int == 30 && near($0.params["y"], 20.6) })
+        expect(browser.sent.filter { $0.method == "Input.dispatchMouseEvent" }.suffix(3).allSatisfy { $0.params["x"] as? Int == 30 && near($0.params["y"], 20.6) })
     }
     // Nor is an element clicked outside a page area of a broken size.
     for (quad, size) in [([780.0, 10, 820, 10, 820, 30, 780, 30], (800.5, 600.0)), ([10.0, 580, 50, 580, 50, 620, 10, 620], (800.0, 600.5))] {
@@ -1283,7 +1283,10 @@ func gestureChecks() throws {
     let paper = try uploadable(home + "/Papers/a b  c.txt", home: home)
     expect(paper.hasSuffix("/Papers/a b  c.txt") && (try? uploadable(home + "/.shortcut", home: home)) == paper)
     expect((try? uploadable(home + "/LibraryNotes/a", home: home)) != nil && (try? uploadable(home + "/Papers/empty", home: home)) != nil)
-    for name in ["/Library/Keys/a", "/library/KEYS/a", "/.ssh/a", "/Papers/.env", "/Papers/key", "/Papers/app/a", "/Papers/../.ssh/a"] {
+    if manager.fileExists(atPath: home + "/library/KEYS/a") {  // (Where upper and lower case are the same.)
+        rejects(.protectedFile) { _ = try uploadable(home + "/library/KEYS/a", home: home) }
+    }
+    for name in ["/Library/Keys/a", "/.ssh/a", "/Papers/.env", "/Papers/key", "/Papers/app/a", "/Papers/../.ssh/a"] {
         rejects(.protectedFile) { _ = try uploadable(home + name, home: home) }
     }
     for name in ["/Papers", "/Papers/pipe", "/Papers/none", "/Papers/a b c.txt"] { rejects(.notFound) { _ = try uploadable(home + name, home: home) } }
@@ -1300,6 +1303,14 @@ func gestureChecks() throws {
         if let field { params["backendNodeId"] = field }
         if let frame { params["frameId"] = frame }
         return ["method": "Page.fileChooserOpened", "sessionId": channel, "params": params]
+    }
+    // A chooser opens when the button comes up.
+    func opens(_ browser: Browser, _ events: [Fields], also: @escaping (Browser) -> Void = { _ in }) {
+        browser.hooks["Input.dispatchMouseEvent"] = { page, params in
+            guard params["type"] as? String == "mouseReleased" else { return }
+            page.events["Input.dispatchMouseEvent"] = events
+            also(page)
+        }
     }
     do {
         let (browser, _, session) = form(), start = browser.sent.count
@@ -1324,9 +1335,9 @@ func gestureChecks() throws {
     for late in [false, true] {
         let (browser, seat, session) = form()
         if late {
-            seat.paused = { if seat.clock > 1 { browser.events["Target.getTargets"] = [chooser()] }; if seat.clock > 1.1 { seat.paused = nil } }
-        } else { browser.events["Input.dispatchMouseEvent"] = [chooser()] }
-        expect(session.run("upload h1 6 \(paper)").filter { $0 != "FILE_PICKER_BLOCKED" } == ["UPLOADED", "DONE 3 OK"])
+            seat.paused = { if seat.clock > 1 { browser.events["Target.getTargets"] = [chooser()]; seat.paused = nil } }
+        } else { opens(browser, [chooser()]) }
+        expect(session.run("upload h1 6 \(paper)") == ["UPLOADED", "DONE 3 OK"])
         expect(mouse(browser).count == 3 && given(browser) == [[paper]] && browser.last("DOM.setFileInputFiles")?["backendNodeId"] as? Int == 41)
         // It is over with the command: a chooser that opens now is blocked as ever.
         browser.events["Target.getTargets"] = [chooser()]
@@ -1335,7 +1346,7 @@ func gestureChecks() throws {
     for (event, outcome) in [(nil, "NO_FILE_FIELD"), (chooser(nil), "NO_FILE_FIELD"), (chooser(in: "F9"), "IN_FRAME"), (chooser(in: nil), "IN_FRAME"),
                              (chooser(on: "s-X"), "NO_FILE_FIELD")] as [(Fields?, String)] {
         let (browser, seat, session) = form()
-        if let event { browser.events["Input.dispatchMouseEvent"] = [event] }
+        if let event { opens(browser, [event]) }
         let blocked = event != nil && event?["sessionId"] as? String == "s-T1"
         expect(session.run("upload h1 6 \(paper)") == (blocked ? ["FILE_PICKER_BLOCKED"] : []) + ["DONE 3 \(outcome)"])
         expect(mouse(browser).count == 3 && given(browser).isEmpty && seat.clock <= 2.06)
@@ -1346,7 +1357,7 @@ func gestureChecks() throws {
         browser.events["DOM.getNodeForLocation"] = [chooser()]
         expect(session.run("upload h1 6 \(paper)") == ["FILE_PICKER_BLOCKED", "DONE 3 NO_FILE_FIELD"] && given(browser).isEmpty)
         // Only the first counts.
-        browser.events["Input.dispatchMouseEvent"] = [chooser(41), chooser(42)]
+        opens(browser, [chooser(41), chooser(42)])
         expect(session.run("upload h1 6 \(paper)") == ["UPLOADED", "FILE_PICKER_BLOCKED", "DONE 4 OK"])
         expect(browser.last("DOM.setFileInputFiles")?["backendNodeId"] as? Int == 41)
         // A page that went elsewhere gets no file, and a link that opens a tab is not opened.
@@ -1354,12 +1365,55 @@ func gestureChecks() throws {
         browser.dom[50] = element("A", 50, ["target", "_blank"])
         expect(session.run("upload h1 6 \(paper)") == ["DONE 5 OPENS_TAB"] && browser.created == 0)
         browser.dom[50] = element("DIV", 50)
-        browser.events["Input.dispatchMouseEvent"] = [chooser()]
-        var pressed = false
-        browser.hooks["Input.dispatchMouseEvent"] = { page, params in
-            if params["type"] as? String == "mouseReleased", !pressed { pressed = true; page.pages["T1"]!.url = "https://other.example/" }
+        // Nor does another page of the same site that the click led to, although the tab and its frame are the same.
+        opens(browser, [chooser()]) { $0.nodes[0]["backendDOMNodeId"] = 2 }
+        expect(session.run("upload h1 6 \(paper)") == ["FILE_PICKER_BLOCKED", "DONE 6 STALE"] && given(browser).count == 1)
+        browser.nodes[0]["backendDOMNodeId"] = 1
+        opens(browser, [chooser()]) { $0.pages["T1"]!.url = "https://other.example/" }
+        expect(session.run("upload h1 6 \(paper)") == ["FILE_PICKER_BLOCKED", "DONE 7 LEFT_SITE"] && given(browser).count == 1)
+    }
+    do {
+        // A chooser that a drag opens is blocked and told.
+        let (browser, _, session) = form()
+        opens(browser, [chooser()])
+        expect(session.run("drag h1 6 7") == ["DRAGGED", "FILE_PICKER_BLOCKED", "DONE 3 OK"] && given(browser).isEmpty)
+    }
+    do {
+        // In a taken frame all of it goes to the frame, and only a chooser of the frame itself counts.
+        let (browser, inner, _, session) = framed()
+        expect(session.run("hover h2 1") == ["HOVERED", "DONE 6 OK"])
+        inner.dom[7] = element("INPUT", 7, ["type", "file"])
+        expect(session.run("upload h2 1 \(paper)") == ["UPLOADED", "DONE 7 OK"])
+        inner.dom[7] = element("BUTTON", 7, [], children: [element("#text", 70)])
+        opens(browser, [chooser(in: "F1", on: "s-F1")])
+        expect(session.run("upload h2 1 \(paper)") == ["UPLOADED", "DONE 8 OK"])
+        opens(browser, [chooser(on: "s-F1")])
+        expect(session.run("upload h2 1 \(paper)") == ["FILE_PICKER_BLOCKED", "DONE 9 IN_FRAME"] && given(browser).count == 2)
+        expect(browser.sent.allSatisfy { !($0.method.hasPrefix("Input.") || $0.method == "DOM.setFileInputFiles") || $0.session == "s-F1" })
+    }
+
+    // The page reacts to the pointer before the press: what moved is aimed at again, and nothing else is ever pressed.
+    for (case_, times) in [("moves", 1), ("flees", 99), ("scrolls", 1)] {
+        for command in ["click h1 6", "upload h1 6 \(paper)", "drag h1 6 7"] {
+            let (browser, _, session) = form()
+            var left = times
+            browser.hooks["Input.dispatchMouseEvent"] = { page, params in
+                guard params["type"] as? String == "mouseMoved", left > 0 else { return }
+                left -= 1
+                if case_ == "scrolls" { page.scroll += 10; return }
+                let top = left % 2 == 0 ? 320.0 : 300.0
+                page.boxes[50] = box(10, top)
+                page.hitAt = { _, y in y > 390 ? 60 : Double(y) == top + 10 ? 50 : 999 }
+            }
+            let reply = session.run(command), presses = mouse(browser).filter { $0["type"] as? String == "mousePressed" }
+            if times == 99 || command.hasPrefix("drag") {
+                expect(reply == ["DONE 3 OBSCURED"] && presses.isEmpty && !mouse(browser).contains { $0["type"] as? String == "mouseReleased" })
+                expect(switches(browser) == (command.hasPrefix("drag") ? [true, false] : []))
+            } else {
+                expect(reply == (command.hasPrefix("click") ? ["CLICKED", "DONE 3 OK"] : ["DONE 3 NO_FILE_FIELD"]))
+                expect(presses.map { $0["y"] as? Int } == [case_ == "moves" ? 330 : 310])
+            }
         }
-        expect(session.run("upload h1 6 \(paper)") == ["FILE_PICKER_BLOCKED", "DONE 6 LEFT_SITE"] && given(browser).count == 1)
     }
 
     // wait: at once, later than any other command may take, never, and not on another site.
@@ -1389,6 +1443,9 @@ func gestureChecks() throws {
         browser.fail = ["Accessibility.getFullAXTree"]
         browser.hooks["Accessibility.getFullAXTree"] = { _, _ in seat.clock += 4 }
         expect(session.run("wait h1 card") == ["DONE 3 INCOMPLETE"] && seat.clock <= 30)
+        // Also when there is no time left for one more look: a failed look is never told as "not there".
+        browser.hooks["Accessibility.getFullAXTree"] = { _, _ in seat.clock += 24.7 }
+        expect(session.run("wait h1 card") == ["DONE 4 INCOMPLETE"])
     }
 }
 
@@ -2307,7 +2364,8 @@ func pointChecks() {
         expect(browser.names(from: start) == [
             "Target.getTargets", "Page.getLayoutMetrics", "Accessibility.getFullAXTree", "DOM.getNodeForLocation",
             "DOM.describeNode", "DOM.describeNode", "DOM.describeNode", "Target.getTargets",
-            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
+            "Input.dispatchMouseEvent", "Page.getLayoutMetrics", "DOM.getNodeForLocation",
+            "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Target.getTargets"])
         expect(browser.sent.filter { $0.method == "DOM.describeNode" }.suffix(3).map { $0.params["backendNodeId"] as? Int } == [70, 7, 1])
         expect(mouse(browser).map { $0["type"] as? String } == ["mouseMoved", "mousePressed", "mouseReleased"])
         expect(mouse(browser).map { $0["button"] as? String } == ["none", "left", "left"])
@@ -2707,7 +2765,9 @@ func frameChecks() {
         start = browser.sent.count
         expect(session.run("click h2 1") == ["CLICKED", "DONE 7 OK"])
         let place = ["s-T1 DOM.getFrameOwner", "s-T1 DOM.getBoxModel"]
-        let strike = ["Target.getTargets"] + Array(repeating: "s-F1 Input.dispatchMouseEvent", count: 3) + ["Target.getTargets"]
+        // Once the pointer is there, the spot is looked at again, in the frame and in the page, before the press.
+        let strike = ["Target.getTargets", "s-F1 Input.dispatchMouseEvent", "s-F1 Page.getLayoutMetrics", "s-F1 DOM.getNodeForLocation"] + place
+            + ["s-T1 Page.getLayoutMetrics", "s-T1 DOM.getNodeForLocation", "s-F1 Input.dispatchMouseEvent", "s-F1 Input.dispatchMouseEvent", "Target.getTargets"]
         expect(steps(browser, from: start) == ["Target.getTargets", "s-F1 DOM.scrollIntoViewIfNeeded", "Target.getTargets", "s-F1 Accessibility.getFullAXTree",
                                                "s-F1 DOM.describeNode", "s-F1 DOM.describeNode", "s-F1 DOM.getContentQuads", "s-F1 Page.getLayoutMetrics",
                                                "s-F1 DOM.describeNode", "s-F1 DOM.getNodeForLocation"] + place
@@ -2757,8 +2817,11 @@ func frameChecks() {
         expect(near(pressed(browser)[0], spot.0) && near(pressed(browser)[1], spot.1))
         let hits = browser.sent.dropFirst(start).filter { $0.method == "DOM.getNodeForLocation" }
         expect(hits.first?.session == "s-F1" && hits.first?.params["x"] as? Int == inFrame.0 && hits.first?.params["y"] as? Int == inFrame.1)
-        let asked = Set(hits.dropFirst().map { "\($0.params["x"]!) \($0.params["y"]!)" })
-        expect(hits.dropFirst().allSatisfy { $0.session == "s-T1" } && asked == Set(onPage.map { "\($0.0) \($0.1)" }) && hits.count == onPage.count + 1)
+        // (Twice the same: before the pointer goes there, and before the press.)
+        let half = hits.count / 2, asked = Set(hits.dropFirst().prefix(half - 1).map { "\($0.params["x"]!) \($0.params["y"]!)" })
+        expect(half == onPage.count + 1 && hits.count == 2 * half && asked == Set(onPage.map { "\($0.0) \($0.1)" }))
+        expect((0..<half).allSatisfy { hits[$0].session == ($0 == 0 ? "s-F1" : "s-T1") && hits[$0].session == hits[$0 + half].session
+            && hits[$0].params["x"] as? Int == hits[$0 + half].params["x"] as? Int && hits[$0].params["y"] as? Int == hits[$0 + half].params["y"] as? Int })
     }
     // A pixel of the picture beside the frame is not in it, on any side, also where the frame's own border is drawn.
     for spot in ["99 60", "400 60", "110 49", "110 250"] {
