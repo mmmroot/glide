@@ -41,6 +41,7 @@ final class FakePhone: PhoneScreen {
     func again(_ part: Part) throws -> Part? {
         var now = listed.first { $0.key == part.key }
         if let became { now?.key = became }
+        if now?.subrole == "AXSecureTextField" { now?.value = "" }
         return now
     }
     func turn() throws -> Turn { turned }
@@ -346,15 +347,24 @@ enum PhoneTests {
         expect(last("type \(name) SAME", one) == "TEXT_DIFFERS", "a field that made something else of it, though another one holds the text")
         fake.onKey = onKey
 
-        // An app that lets the text go by right after the touch gets it once more; one where something happened does not.
-        (fake.did, fake.deaf, fake.listed[0].value) = ([], 1, "Name")
-        expect(one.run("type \(name) Ann").ok && fake.did == ["set Ann", "set Ann", "key 27", "key 42"], "a text that went by: \(fake.did)")
+        // An app that lets the text go by gets it again; one where something happened does not.
+        for deaf in [1, 2] {
+            (fake.did, fake.deaf, fake.listed[0].value) = ([], deaf, "Name")
+            expect(one.run("type \(name) Ann").ok && fake.did == Array(repeating: "set Ann", count: deaf + 1) + ["key 27", "key 42"], "a text that went by: \(fake.did)")
+        }
         (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
-        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "set Ann"], "twice at most: \(fake.did)")
-        // Not when the focus left, the field is gone, another element took its place, or the field is one of a web page.
-        for change in [{ fake.listed[0].focused = false }, { fake.listed.removeFirst() }, { fake.became = "1/98" }] as [() -> Void] {
+        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "set Ann", "set Ann"], "again twice at most: \(fake.did)")
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
+        expect(last("type \(name) 1234", one) == "TEXT_DIFFERS" && fake.did == ["set 1234"], "a code only once: \(fake.did)")
+        (fake.did, fake.deaf, fake.listed[2].held) = ([], 9, 3)
+        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == ["set "], "a protected field only once: \(fake.did)")
+        fake.listed[2].held = 0
+        // Not when the focus left, the field is gone or became another kind, another element took its place, or the field is one of a web page.
+        for change in [{ fake.listed[0].focused = false }, { fake.listed[0].enabled = false }, { fake.listed[0].role = "AXStaticText" },
+                       { fake.listed[0].subrole = "AXSecureTextField" }, { fake.listed.removeFirst() }, { fake.became = "1/98" }] as [() -> Void] {
+            fake.listed[0].value = ""
             let listed = fake.listed
-            (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
+            (fake.did, fake.deaf) = ([], 9)
             fake.onTime = { _ in if fake.did == ["set Ann"], fake.listed.count == listed.count { change() } }
             expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann"], "not set again: \(fake.did)")
             (fake.onTime, fake.became, fake.listed) = ({ _ in }, nil, listed)
@@ -365,8 +375,8 @@ enum PhoneTests {
         fake.listed[0] = own
         (fake.did, fake.deaf, fake.listed[0].value) = ([], 0, "")
         var full: Double?
-        fake.onTime = { if fake.listed[0].value == "1234", full == nil { full = $0 }; if let full, $0 > full + 0.05 { fake.listed[0].value = "" } }
-        expect(last("type \(name) 1234", one) == "TEXT_DIFFERS" && fake.did.filter { $0 == "set 1234" }.count == 1, "a field that sent itself off: \(fake.did)")
+        fake.onTime = { if fake.listed[0].value == "Full", full == nil { full = $0 }; if let full, $0 > full + 0.05 { fake.listed[0].value = "" } }
+        expect(last("type \(name) Full", one) == "TEXT_DIFFERS" && fake.did.filter { $0 == "set Full" }.count == 1, "a field that sent itself off: \(fake.did)")
         fake.onTime = { _ in }
 
         // A field that takes no other key, one that writes capitals, and one of numbers.
