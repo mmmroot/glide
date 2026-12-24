@@ -511,6 +511,17 @@ final class Phone {
             throw Outcome.differs
         }
         try screen.set(secret ? "" : text, in: part)
+        // Right after the touch an app can let the text go by without a word. It is set once more, but only where nothing at all
+        // happened: a field that sent itself off when it was full must not send twice.
+        if !secret, part.value != text, part.pid == before.app.pid {
+            let set = now()
+            var ignored = true
+            while ignored, now() - set < 0.3 {
+                pause(0.02)
+                ignored = try screen.again(part).map { $0.key == part.key && $0.focused && $0.value == part.value } ?? false
+            }
+            if ignored { try screen.set(text, in: part) }
+        }
         try holds { secret ? $0.held == 0 : $0.value == text }
         try screen.press(usage: text.contains(where: \.isLetter) ? 27 : 39, shift: false)
         try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && $0.value.hasPrefix(text) }

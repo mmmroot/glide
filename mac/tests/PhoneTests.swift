@@ -46,6 +46,7 @@ final class FakePhone: PhoneScreen {
     func turn() throws -> Turn { turned }
     var drew: Double?
     func drawn() -> TimeInterval? { drew }
+    var deaf = 0        // How many texts it still lets go by.
     var readied = 0
     func ready() { readied += 1 }
     func touch(_ spot: CGPoint, _ contact: Contact) throws {
@@ -58,6 +59,7 @@ final class FakePhone: PhoneScreen {
     }
     func set(_ text: String, in part: Part) throws {
         did.append("set \(text)")
+        if deaf > 0 { deaf -= 1; return }
         guard let place = listed.firstIndex(where: { $0.key == part.key }) else { return }
         if part.subrole == "AXSecureTextField" { listed[place].held = text.count } else { listed[place].value = text }
     }
@@ -343,6 +345,29 @@ enum PhoneTests {
         }
         expect(last("type \(name) SAME", one) == "TEXT_DIFFERS", "a field that made something else of it, though another one holds the text")
         fake.onKey = onKey
+
+        // An app that lets the text go by right after the touch gets it once more; one where something happened does not.
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 1, "Name")
+        expect(one.run("type \(name) Ann").ok && fake.did == ["set Ann", "set Ann", "key 27", "key 42"], "a text that went by: \(fake.did)")
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
+        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "set Ann"], "twice at most: \(fake.did)")
+        // Not when the focus left, the field is gone, another element took its place, or the field is one of a web page.
+        for change in [{ fake.listed[0].focused = false }, { fake.listed.removeFirst() }, { fake.became = "1/98" }] as [() -> Void] {
+            let listed = fake.listed
+            (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
+            fake.onTime = { _ in if fake.did == ["set Ann"], fake.listed.count == listed.count { change() } }
+            expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann"], "not set again: \(fake.did)")
+            (fake.onTime, fake.became, fake.listed) = ({ _ in }, nil, listed)
+        }
+        let own = fake.listed[0]
+        (fake.did, fake.deaf, fake.listed[0]) = ([], 9, part(1, "AXTextField", "Name", 0, 100, value: "old", pid: 2))
+        expect(last("type \"Name\" Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann"], "nor in a web page: \(fake.did)")
+        fake.listed[0] = own
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 0, "")
+        var full: Double?
+        fake.onTime = { if fake.listed[0].value == "1234", full == nil { full = $0 }; if let full, $0 > full + 0.05 { fake.listed[0].value = "" } }
+        expect(last("type \(name) 1234", one) == "TEXT_DIFFERS" && fake.did.filter { $0 == "set 1234" }.count == 1, "a field that sent itself off: \(fake.did)")
+        fake.onTime = { _ in }
 
         // A field that takes no other key, one that writes capitals, and one of numbers.
         fake.did = []
