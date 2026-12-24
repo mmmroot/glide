@@ -267,8 +267,10 @@ final class Link {
         for (method, _) in asked { try allow(method, deadline) }
         do {
             for (index, (method, params)) in asked.enumerated() {
-                // What follows the first is sent even if the time runs out in between: a button that went down goes up.
-                open[try post(method, params, session, index == 0 ? deadline : max(deadline, now() + 1))] = index
+                // An input that follows another is sent even if the time runs out in between: a button that went down goes
+                // up. Of questions the rest is left out then.
+                if index > 0, method.reads, now() >= deadline { break }
+                open[try post(method, params, session, index == 0 || method.reads ? deadline : max(deadline, now() + 1))] = index
             }
             while !open.isEmpty {
                 let text = try wire.receive(until: deadline)
@@ -750,6 +752,7 @@ final class Session {
         owed = false
         deadline = desk.now() + 15
         seen = nil
+        let noted = link.notes
         var reply = [String]()
         var outcome = "OK"
         if verdict {
@@ -789,6 +792,7 @@ final class Session {
             // A step may take a closed connection for something milder; the session is over all the same. And whatever
             // another Chrome answered is no answer.
             if link.closed || !genuine() {
+                if !genuine() { link.notes = noted }
                 abandon()
                 reply = []
                 outcome = Outcome.identity.rawValue
@@ -973,8 +977,14 @@ final class Session {
                 if !found.isEmpty { return bounded(found) }
             } catch Outcome.incomplete where !link.closed && desk.now() + 0.5 <= end {}
             guard desk.now() + 0.5 <= end else { throw Outcome.notFound }
-            desk.pause(0.5)
+            try pause(0.5)
         }
+    }
+
+    // Between two looks at the page. A Chrome that is not the one of the start is not looked at for long.
+    private func pause(_ time: TimeInterval) throws {
+        try link.gate?()
+        desk.pause(time)
     }
 
     // Keeps a reading as the latest one and answers its lines with their numbers. A control keeps its number while the
@@ -1014,7 +1024,7 @@ final class Session {
         }
         var now: Reading?, since = begun, quiet = false
         while !quiet, now == nil || desk.now() - begun < 5 {
-            if now != nil { desk.pause(0.1) }
+            if now != nil { try pause(0.1) }
             do {
                 let next = try look(handle)
                 if next != now { since = desk.now() }
@@ -1024,7 +1034,7 @@ final class Session {
             } catch Outcome.incomplete where !link.closed && (now != nil || desk.now() - begun < 5) {
                 // A page that is just being loaded cannot be read for a moment. It is not quiet either.
                 since = desk.now()
-                if now == nil { desk.pause(0.1) }
+                if now == nil { try pause(0.1) }
             }
         }
         _ = try prove(handle)
@@ -1916,6 +1926,7 @@ final class Session {
     // exchange before it, and whether or not it succeeds, the window check and the proof follow at once, before
     // anything else is read or sent.
     private func scripted<T>(_ handle: Handle, waiting: Bool = true, _ exchange: () throws -> T) throws -> Result<T, Error> {
+        rests = nil
         _ = try prove(handle, waiting: waiting)
         let result = Result { try exchange() }
         watch(handle)

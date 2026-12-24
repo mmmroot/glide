@@ -432,6 +432,12 @@ func sessionChecks() throws {
         expect(browser.sent.dropFirst(start).map { $0.params["type"] as? String } == ["mousePressed", "mouseReleased"] && browser.deadlines.last == 6)
         rejects(.incomplete) { _ = try link.calls(pair, until: 1) }
         expect(browser.sent.count == start + 2)
+        // Of questions the rest is left out then, and has no answer.
+        clock = 0
+        browser.hooks["DOM.describeNode"] = { _, _ in clock = 5 }
+        expect(told(try link.calls(asked, on: "s-T1", until: 1)).suffix(3) == ["failed", "failed", "failed"] && browser.sent.count == start + 3)
+        browser.hooks = [:]
+        browser.queue = []
         // A connection that is lost in between ends all of it.
         clock = 0
         browser.hooks["DOM.getBoxModel"] = { browser, _ in browser.closed = true }
@@ -697,8 +703,21 @@ func sessionChecks() throws {
         }
         let start = moves(browser), pressed = presses(browser)
         expect(session.run("click h1 1").first == "CLICKED" && presses(browser) == pressed + 1)
-        // (Being refused moved nothing, and the pointer still rests where it was.)
-        expect(moves(browser) == start + (between == "covered" ? 0 : 1))
+        // (A click that is refused has scrolled before.)
+        expect(moves(browser) == start + 1)
+    }
+    // Page script that Glide itself sets off, by scrolling or moving the focus, may have changed what is under the pointer.
+    do {
+        let (browser, _, session) = held()
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 3 OK"])
+        browser.away = true
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 4 OK"] && browser.count("DOM.scroll") == 1 && moves(browser) == 2)
+        browser.focusLands = false
+        expect(session.run("type h1 2 x") == ["DONE 5 NOT_EDITABLE"])
+        expect(session.run("click h1 1") == ["CLICKED", "DONE 6 OK"] && moves(browser) == 3 && presses(browser) == 3)
+        let (page, _, _, frame) = framed()
+        for number in 6...7 { expect(frame.run("click h2 1") == ["CLICKED", "DONE \(number) OK"]) }
+        expect(moves(page) == 2 && presses(page) == 2)
     }
     // A resting pointer is no reason to press what is not the same any more.
     for (trick, outcome) in [("renamed", "STALE"), ("gone", "STALE"), ("document", "STALE"), ("covered", "OBSCURED"), ("newtab", "OPENS_TAB"), ("form", "OPENS_TAB"),
@@ -1194,15 +1213,16 @@ func sessionChecks() throws {
     for command in ["click h1 1", "click h1 3", "click h1 9", "type h1 2 x", "type h1 5 x", "key h1 Enter", "key h1 F9", "observe h1", "find h1 Add", "wait h1 Add",
                     "changes h1", "picture h1", "picture h1 anyway", "point h1 10 10", "hover h1 1", "drag h1 1 3", "read h1 1", "script h1 1",
                     "upload h1 1 /missing", "open https://example.com/x", "hold https://example.com/app", "close h1", "nonsense", "quit"] {
-        for prompt in [false, true] {
+        for event in ["", "Page.javascriptDialogOpening", "Page.fileChooserOpened"] {
             let (browser, seat, session) = pictured()
             seat.running = false
-            if prompt {
-                for method in reads { browser.events[method] = [["method": "Page.javascriptDialogOpening", "sessionId": "s-T1", "params": ["type": "alert"]]] }
+            if !event.isEmpty {
+                for method in reads { browser.events[method] = [["method": event, "sessionId": "s-T1", "params": ["type": "alert"]]] }
             }
             let start = browser.sent.count
             expect(session.run(command) == ["DONE 4 CHROME_UNAVAILABLE"] && session.over && session.lost)
-            expect(Set(browser.names(from: start)).isSubset(of: reads) && seat.kept.count == 1 && seat.activated.isEmpty)
+            // Nor is it waited for: `wait` and `changes` end before their first pause.
+            expect(Set(browser.names(from: start)).isSubset(of: reads) && seat.kept.count == 1 && seat.activated.isEmpty && seat.clock == 0)
             let end = browser.sent.count
             expect(session.run("observe h1") == ["DONE 5 CHROME_UNAVAILABLE"] && browser.sent.count == end)
         }
