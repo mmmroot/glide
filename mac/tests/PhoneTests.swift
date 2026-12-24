@@ -537,7 +537,7 @@ enum PhoneTests {
         expect(one.run("type \"Title\" Tea").ok && fake.listed[3].value == "Tea", "a field by the word it shows: \(fake.listed[3].value)")
         expect(last("type \"Te\" Tea", one) == "NOT_FOUND", "not by a part of it")
         fake.listed[3].value = "Pay l"
-        expect(touched("tap \"Pay l\"") != 220, "what a field shows whole, before the start of another label")
+        expect(touched("tap \"Pay l\"") == 320, "what a field shows whole, before the start of another label")
         fake.listed[3].value = "Terms"
         expect(touched("tap \"Terms\"") == 720, "what has the label, before what a field shows")
         for change in [{ $0.subrole = "AXSecureTextField" }, { $0.label = "Full name" }, { $0.role = "AXSlider" }] as [(inout Part) -> Void] {
