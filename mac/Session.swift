@@ -25,6 +25,11 @@ enum Method: String, CaseIterable {
     case owner = "DOM.getFrameOwner"
     case box = "DOM.getBoxModel"
     case evaluate = "Runtime.evaluate"
+    case resolve = "DOM.resolveNode"
+    case callOn = "Runtime.callFunctionOn"
+    case files = "DOM.setFileInputFiles"
+    case interceptDrags = "Input.setInterceptDrags"
+    case drag = "Input.dispatchDragEvent"
 }
 
 typealias Fields = [String: Any]
@@ -145,6 +150,28 @@ func ownedSmallFile(_ path: String) throws -> String {
     return text
 }
 
+// The file `upload` may hand to a page, by its true path: an ordinary file of this user, not below a hidden folder, not
+// hidden itself and not in the user's Library, where keys, browser profiles and the data of apps are.
+func uploadable(_ raw: String, home: String = NSHomeDirectory(), owner: uid_t = getuid()) throws -> String {
+    guard raw.hasPrefix("/") else { throw Outcome.arguments }
+    let fd = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { throw Outcome.notFound }
+    defer { close(fd) }
+    var info = stat(), library = stat(), room = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner, fcntl(fd, F_GETPATH, &room) == 0,
+          let path = String(bytes: room.prefix { $0 != 0 }, encoding: .utf8), path.hasPrefix("/") else { throw Outcome.notFound }
+    guard stat(home + "/Library", &library) == 0, !path.split(separator: "/").contains(where: { $0.hasPrefix(".") })
+    else { throw Outcome.protectedFile }
+    // (By the folder itself, not by its name: a path can be spelled in more than one way.)
+    var folder = path as NSString
+    while folder.length > 1 {
+        folder = folder.deletingLastPathComponent as NSString
+        guard stat(folder as String, &info) == 0, info.st_dev != library.st_dev || info.st_ino != library.st_ino
+        else { throw Outcome.protectedFile }
+    }
+    return path
+}
+
 // True when the given process itself listens for TCP connections on 127.0.0.1 at the port.
 func listens(_ pid: pid_t, on port: Int) -> Bool {
     let stride = MemoryLayout<proc_fdinfo>.stride
@@ -177,6 +204,11 @@ final class Link {
     var managed = Set<String>()
     var notes = [String]()
     var leaving: String?
+    // The channel on which a running `upload` or `drag` expects a file chooser or a drag, and the first of each that
+    // Chrome reported there since. Nothing of it outlives the command.
+    var expecting: String? { didSet { (chooser, dragged) = (nil, nil) } }
+    private(set) var chooser: Fields?
+    private(set) var dragged: Fields?
     // Set when the wire says the connection is closed. From then on nothing is sent, and every call fails the same
     // way, also where the caller ignores the failure of a single call.
     private(set) var closed = false
@@ -227,7 +259,12 @@ final class Link {
                 _ = try post(.dialog, ["accept": accept], from, deadline)
                 if !accept { notes.append("DIALOG_DISMISSED") }
             } else if event == "Page.fileChooserOpened" {
-                notes.append("FILE_PICKER_BLOCKED")
+                if from == expecting, chooser == nil { chooser = reply["params"] as? Fields ?? [:] } else { notes.append("FILE_PICKER_BLOCKED") }
+            } else if event == "Input.dragIntercepted", from == expecting, dragged == nil,
+                      let data = (reply["params"] as? Fields)?["data"] as? Fields,
+                      let items = data["items"] as? [Fields], let mask = data["dragOperationsMask"] as? Int {
+                // Files the page may have put into it are left out.
+                dragged = ["items": items, "dragOperationsMask": mask]
             }
         }
     }
@@ -299,6 +336,25 @@ private func attributes(_ node: Fields) -> [String: String] {
 
 // Elements that hold another document.
 private let frameOwners: Set<String> = ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME", "PORTAL"]
+
+// A closed drop-down: a click on it opens a menu of the system, on the screen.
+private func dropDown(_ name: String, _ attributes: [String: String]) -> Bool {
+    name == "SELECT" && attributes["multiple"] == nil && (Int(attributes["size"] ?? "") ?? 1) <= 1
+}
+
+// The one script Glide adds itself, called on an option of a drop-down. It holds no text of the page or the operator.
+let chooseScript = """
+    function() {
+      const menu = this.closest("select");
+      if (!this.isConnected || !menu) return "stale";
+      if (this.matches(":disabled") || menu.matches(":disabled")) return "disabled";
+      if (!this.selected) {
+        this.selected = true;
+        for (const kind of ["input", "change"]) menu.dispatchEvent(new Event(kind, {bubbles: true}));
+      }
+      return "chosen";
+    }
+    """
 
 // Whether activating this node opens another tab or window. `control` is the node that takes the click itself.
 private func opensTab(_ name: String, _ attributes: [String: String], control: Bool) -> Bool {
@@ -780,18 +836,18 @@ final class Session {
             guard let start = fields.count == 2 ? 1 : canonicalID(fields[2]).map({ Int($0) }), start > 0 else { throw Outcome.arguments }
             return bounded(remember(try look(handle), of: id), from: start, next: true)
         case ("find", 3...):
-            let (id, handle) = try held(fields[1]), words = fields.dropFirst(2).filter { !$0.isEmpty }
-            guard !words.isEmpty else { throw Outcome.arguments }
-            let found = remember(try look(handle), of: id).filter { line in
-                words.allSatisfy { line.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
-            }
+            let found = try find(fields)
             guard !found.isEmpty else { throw Outcome.notFound }
             return bounded(found)
+        case ("wait", 3...): return try wait(fields)
         case ("changes", 2): return try changes(fields[1])
         case ("picture", 3) where fields[2] == "anyway": return [try picture(fields[1], anyway: true)]
         case ("picture", 2): return [try picture(fields[1])]
         case ("point", 4): return try point(fields[1], fields[2], fields[3])
         case ("click", 3): return try click(fields[1], fields[2])
+        case ("hover", 3): return try hover(fields[1], fields[2])
+        case ("drag", 4): return try drag(fields[1], fields[2], fields[3])
+        case ("upload", 4...): return try upload(fields[1], fields[2], fields.dropFirst(3).joined(separator: " "))
         case ("type", 4...): return try type(fields[1], fields[2], fields.dropFirst(3).joined(separator: " "))
         case ("read", 3...): return try evaluate(fields[1], fields.dropFirst(2).joined(separator: " "), acting: false)
         case ("script", 3...): return try evaluate(fields[1], fields.dropFirst(2).joined(separator: " "), acting: true)
@@ -830,6 +886,30 @@ final class Session {
         // A field that is gone by now is a page in motion, not a wrong number of the operator.
         do { return Reading(root: root(nodes), lines: frames + (try outline(nodes) { protected(try self.describe($0, handle).attributes) })) }
         catch Outcome.stale { throw Outcome.incomplete }
+    }
+
+    // The lines of one reading that hold all the words of the command.
+    private func find(_ fields: [String]) throws -> [String] {
+        let (id, handle) = try held(fields[1]), words = fields.dropFirst(2).filter { !$0.isEmpty }
+        guard !words.isEmpty else { throw Outcome.arguments }
+        return remember(try look(handle), of: id).filter { line in
+            words.allSatisfy { line.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        }
+    }
+
+    // The same, looked for every 0.5 s until something is found, for at most 25 s: `send` and `serve` wait longer. A page
+    // that is just being loaded cannot be read for a moment.
+    private func wait(_ fields: [String]) throws -> [String] {
+        let end = desk.now() + 25
+        deadline = end + 5
+        while true {
+            do {
+                let found = try find(fields)
+                if !found.isEmpty { return bounded(found) }
+            } catch Outcome.incomplete where !link.closed && desk.now() < end {}
+            guard desk.now() + 0.5 <= end else { throw Outcome.notFound }
+            desk.pause(0.5)
+        }
     }
 
     // Keeps a reading as the latest one and answers its lines with their numbers. A control keeps its number while the
@@ -1233,30 +1313,33 @@ final class Session {
         }
     }
 
-    // `inside` is the node and what it contains in its own document; `opens` is the part of it that sits in a new-tab link or form.
+    // `inside` is the node and what it contains in its own document; `opens` is the part of it that sits in a new-tab link
+    // or form, and `menus` the part that sits in a drop-down.
     private func describe(_ backend: Int, _ handle: Handle, deep: Bool = false) throws
-        -> (name: String, attributes: [String: String], inside: Set<Int>, opens: Set<Int>) {
+        -> (name: String, attributes: [String: String], inside: Set<Int>, opens: Set<Int>, menus: Set<Int>) {
         var params: Fields = ["backendNodeId": backend]
         if deep { params["depth"] = -1; params["pierce"] = true }
         guard let node = (try? link.call(.describe, params, on: handle.channel, until: deadline))?["node"] as? Fields
         else { throw Outcome.stale }
         func name(_ node: Fields) -> String { (node["nodeName"] as? String ?? "").uppercased() }
-        var inside = Set<Int>(), opens = Set<Int>(), queue = [(node, false)]
-        while let (next, risky) = queue.popLast() {
+        var inside = Set<Int>(), opens = Set<Int>(), menus = Set<Int>(), queue = [(node, false, false)]
+        while let (next, risky, menu) = queue.popLast() {
             // Another document is never part of the element: a click there is a click somewhere else.
             guard !frameOwners.contains(name(next)) else { continue }
             if let id = next["backendNodeId"] as? Int {
                 inside.insert(id)
                 if risky { opens.insert(id) }
+                if menu { menus.insert(id) }
             }
             guard inside.count <= 5000 else { throw Outcome.incomplete }
             for key in ["children", "shadowRoots", "pseudoElements"] {
                 for child in next[key] as? [Fields] ?? [] {
-                    queue.append((child, risky || opensTab(name(child), attributes(child), control: true)))
+                    queue.append((child, risky || opensTab(name(child), attributes(child), control: true),
+                                  menu || dropDown(name(child), attributes(child))))
                 }
             }
         }
-        return (name(node), attributes(node), inside, opens)
+        return (name(node), attributes(node), inside, opens, menus)
     }
 
     // The numbered element must still be the same thing the operator saw.
@@ -1267,49 +1350,109 @@ final class Session {
         return element
     }
 
-    private func locate(_ handle: Handle, _ index: String) throws -> (Element, Fields, [Fields]) {
-        let element = try chosen(handle, index), nodes = try tree(handle)
+    private func locate(_ handle: Handle, _ index: String, in nodes: [Fields]? = nil) throws -> (Element, Fields, [Fields]) {
+        let element = try chosen(handle, index), nodes = try nodes ?? tree(handle)
         guard let node = nodes.first(where: { $0["backendDOMNodeId"] as? Int == element.backend && $0["ignored"] as? Bool != true }),
               text(node, "role") == element.role, text(node, "name") == element.name else { throw Outcome.stale }
         return (element, node, nodes)
     }
 
     private func click(_ token: String, _ index: String) throws -> [String] {
-        let (_, handle) = try held(token)
-        let backend = try chosen(handle, index).backend
+        let (_, handle) = try held(token), role = try chosen(handle, index).role
         begin()
-        // Scrolling runs page script, so it comes first: nothing that is checked below can change before the click.
-        let scrolled = try scripted(handle) {
+        // An option of a drop-down has no place on the page: it is looked at before anything scrolls.
+        if ["option", "combobox"].contains(role), try choose(handle, index) { return ["CHOSEN"] }
+        let (element, node, nodes) = try reach(handle, index)
+        if let address = try opening(node, nodes, handle) {
+            // (From a frame nothing is opened: the page may have forbidden the frame to open tabs.)
+            guard handle.tab == nil, address.utf8.count <= 2048, Origin(address) == handle.origin,
+                  address.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }),
+                  handles.count < 8 else { throw Outcome.opensTab }
+            return ["OPENED h\(try create(address, handle.origin))"]
+        }
+        let (x, y) = try aim(handle, element)
+        return try strike(handle, x, y)
+    }
+
+    // Chooses the option of a drop-down. False when the element is neither one nor a drop-down itself.
+    private func choose(_ handle: Handle, _ index: String) throws -> Bool {
+        _ = try prove(handle)
+        let (element, node, nodes) = try locate(handle, index), own = try describe(element.backend, handle)
+        guard !dropDown(own.name, own.attributes) else { throw Outcome.chooseOption }
+        guard own.name == "OPTION" else { return false }
+        var current = node, found = false
+        for _ in 0..<8 where !found {
+            guard let parent = current["parentId"] as? String, let next = nodes.first(where: { $0["nodeId"] as? String == parent }) else { break }
+            current = next
+            guard let backend = current["backendDOMNodeId"] as? Int else { continue }
+            let above = try describe(backend, handle)
+            guard above.name == "SELECT" else { continue }
+            guard dropDown(above.name, above.attributes) else { return false }
+            found = true
+        }
+        guard found else { return false }
+        guard !flag(node, "disabled") else { throw Outcome.notEditable }
+        guard let object = (try link.call(.resolve, ["backendNodeId": element.backend], on: handle.channel, until: deadline)["object"]
+            as? Fields)?["objectId"] as? String else { throw Outcome.stale }
+        var answer = Fields()
+        try send(handle) {
+            answer = try self.link.call(.callOn, ["objectId": object, "functionDeclaration": chooseScript, "returnByValue": true],
+                                        on: handle.channel, until: self.deadline)
+        }
+        guard answer["exceptionDetails"] == nil else { throw Outcome.incomplete }
+        switch (answer["result"] as? Fields)?["value"] as? String {
+        case "chosen": return true
+        case "disabled": throw Outcome.notEditable
+        case "stale": throw Outcome.stale
+        default: throw Outcome.incomplete
+        }
+    }
+
+    private func scroll(_ handle: Handle, to backend: Int) throws -> Result<Fields, Error> {
+        try scripted(handle) {
             try self.link.call(.scroll, ["backendNodeId": backend], on: handle.channel, until: self.deadline)
         }
-        let (element, node, nodes) = try locate(handle, index)
+    }
+
+    // Brings an element into the window. Scrolling runs page script, so it comes first: nothing that is checked after it
+    // can change before the input.
+    private func reach(_ handle: Handle, _ index: String) throws -> (Element, Fields, [Fields]) {
+        let scrolled = try scroll(handle, to: chosen(handle, index).backend), found = try locate(handle, index)
         _ = try scrolled.get()
-        // A new tab or window always brings Chrome to the front, so such a click is never sent.
+        return found
+    }
+
+    // A new tab or window always brings Chrome to the front, so a press that opens one is never sent. The answer is the
+    // address of a link that opens a tab, and nil when nothing around the element does.
+    private func opening(_ node: Fields, _ nodes: [Fields], _ handle: Handle) throws -> String? {
         var byID = [String: Fields]()
         for node in nodes { if let id = node["nodeId"] as? String, byID[id] == nil { byID[id] = node } }
         var current = node
         for depth in 0... {
             if let backend = current["backendDOMNodeId"] as? Int {
-                let (name, attributes, _, _) = try describe(backend, handle)
+                let (name, attributes, _, _, _) = try describe(backend, handle)
+                guard depth > 0 || !dropDown(name, attributes) else { throw Outcome.chooseOption }
                 if opensTab(name, attributes, control: depth == 0) {
                     let address = (current["properties"] as? [Fields] ?? []).first { $0["name"] as? String == "url" }
                         .flatMap { ($0["value"] as? Fields)?["value"] as? String }
-                    // (From a frame nothing is opened: the page may have forbidden the frame to open tabs.)
-                    guard handle.tab == nil, ["A", "AREA"].contains(name), let address, address.utf8.count <= 2048,
-                          Origin(address) == handle.origin,
-                          address.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }),
-                          handles.count < 8 else { throw Outcome.opensTab }
-                    return ["OPENED h\(try create(address, handle.origin))"]
+                    guard ["A", "AREA"].contains(name), let address else { throw Outcome.opensTab }
+                    return address
                 }
             }
             // A walk that does not reach the top of the page proves nothing, so it refuses.
             guard let parent = current["parentId"] else {
                 guard text(current, "role") == "RootWebArea" else { throw Outcome.opensTab }
-                break
+                return nil
             }
             guard depth < 256, let next = (parent as? String).flatMap({ byID[$0] }) else { throw Outcome.opensTab }
             current = next
         }
+        return nil
+    }
+
+    // The middle of an element, once it is certain that the pointer meets the element there. `pressing` is false when
+    // the pointer only goes there.
+    private func aim(_ handle: Handle, _ element: Element, pressing: Bool = true) throws -> (Double, Double) {
         let quads = try link.call(.quads, ["backendNodeId": element.backend], on: handle.channel, until: deadline)["quads"]
         let sight = try sight(handle)
         guard let quad = (quads as? [[Double]])?.first, quad.count == 8, quad.allSatisfy(\.isFinite) else { throw Outcome.obscured }
@@ -1324,9 +1467,111 @@ final class Session {
         // (The numbers of another document's nodes may be the same, so it must be this document that is hit.)
         guard let hit = try? link.call(.hit, spot, on: handle.channel, until: deadline), hit["frameId"] as? String == handle.target,
               let top = hit["backendNodeId"] as? Int, within.inside.contains(top) else { throw Outcome.obscured }
-        guard !within.opens.contains(top) else { throw Outcome.opensTab }
+        if pressing {
+            guard !within.opens.contains(top) else { throw Outcome.opensTab }
+            guard !within.menus.contains(top) else { throw Outcome.chooseOption }
+        }
         try uncovered(handle, sight, x, y)
-        return try strike(handle, x, y)
+        return (x, y)
+    }
+
+    private func hover(_ token: String, _ index: String) throws -> [String] {
+        let (_, handle) = try held(token)
+        begin()
+        let (x, y) = try aim(handle, try reach(handle, index).0, pressing: false)
+        try send(handle) { try self.mouse(handle, "mouseMoved", x, y) }
+        return ["HOVERED"]
+    }
+
+    // Presses on one element, moves in five steps to another and lets go there. What the page declares draggable is
+    // dragged by Chrome itself: it is made to hand that drag over instead of starting one on the owner's screen.
+    private func drag(_ token: String, _ from: String, _ to: String) throws -> [String] {
+        let (_, handle) = try held(token)
+        guard handle.tab == nil, from != to else { throw Outcome.arguments }
+        let ends = [from, to], targets = try ends.map { try chosen(handle, $0).backend }
+        begin()
+        for target in targets { _ = try scroll(handle, to: target).get() }
+        // Nothing scrolls from here on, and both must be in the window as it is.
+        let sight = try sight(handle), nodes = try tree(handle)
+        let places = try ends.map { index in
+            let (element, node, _) = try locate(handle, index, in: nodes)
+            guard try opening(node, nodes, handle) == nil else { throw Outcome.opensTab }
+            return try aim(handle, element)
+        }
+        guard try self.sight(handle) == sight else { throw Outcome.stale }
+        let (start, end) = (places[0], places[1])
+        defer {
+            link.expecting = nil
+            if !over {
+                _ = try? link.call(.interceptDrags, ["enabled": false], on: handle.channel, until: max(deadline, desk.now() + 2))
+            }
+        }
+        _ = try link.call(.interceptDrags, ["enabled": true], on: handle.channel, until: deadline)
+        try send(handle) {
+            self.link.expecting = handle.channel
+            try self.mouse(handle, "mouseMoved", start.0, start.1)
+            let moved = Result {
+                try self.mouse(handle, "mousePressed", start.0, start.1, held: true)
+                for step in 1...5 {
+                    let part = Double(step) / 5
+                    try self.mouse(handle, "mouseMoved", start.0 + (end.0 - start.0) * part, start.1 + (end.1 - start.1) * part, held: true)
+                }
+                guard let data = self.link.dragged else { return }
+                for kind in ["dragEnter", "dragOver", "drop"] {
+                    _ = try self.link.call(.drag, ["type": kind, "x": end.0, "y": end.1, "data": data], on: handle.channel, until: self.deadline)
+                }
+            }
+            // The button must not stay down in the page, whatever went wrong and also when the time is up.
+            self.deadline = max(self.deadline, self.desk.now() + 2)
+            let released = Result { try self.mouse(handle, "mouseReleased", end.0, end.1) }
+            try moved.get()
+            try released.get()
+        }
+        return ["DRAGGED"]
+    }
+
+    // Hands one file to a file field, or to the field whose chooser the clicked control opens. The chooser itself never
+    // opens: Chrome is made to report it instead (`adopt`).
+    private func upload(_ token: String, _ index: String, _ raw: String) throws -> [String] {
+        let (_, handle) = try held(token)
+        _ = try chosen(handle, index)
+        let file = try uploadable(raw)
+        func fill(_ field: Int) throws -> [String] {
+            try send(handle) {
+                _ = try self.link.call(.files, ["backendNodeId": field, "files": [file]], on: handle.channel, until: self.deadline)
+            }
+            return ["UPLOADED"]
+        }
+        begin()
+        _ = try prove(handle)
+        let (field, node, _) = try locate(handle, index), own = try describe(field.backend, handle)
+        if own.name == "INPUT", own.attributes["type"]?.lowercased() == "file" {
+            guard !flag(node, "disabled"), own.attributes["disabled"] == nil else { throw Outcome.notEditable }
+            return try fill(field.backend)
+        }
+        let (element, control, nodes) = try reach(handle, index)
+        guard try opening(control, nodes, handle) == nil else { throw Outcome.opensTab }
+        let (x, y) = try aim(handle, element)
+        // Only a chooser that opens from here on is this command's.
+        link.expecting = handle.channel
+        var filled = false
+        defer {
+            if link.chooser != nil, !filled { link.notes.append("FILE_PICKER_BLOCKED") }
+            link.expecting = nil
+        }
+        _ = try strike(handle, x, y)
+        let end = desk.now() + 2
+        while link.chooser == nil, desk.now() < end {
+            desk.pause(0.05)
+            _ = try prove(handle)
+        }
+        guard let chooser = link.chooser else { throw Outcome.noFileField }
+        // It can be a field of another document in the same process, perhaps another site's.
+        guard chooser["frameId"] as? String == handle.target else { throw Outcome.inFrame }
+        guard let field = chooser["backendNodeId"] as? Int else { throw Outcome.noFileField }
+        let reply = try fill(field)
+        filled = true
+        return reply
     }
 
     // A click at a pixel of the latest picture, for what a page draws and `observe` cannot list. For a frame it is a
@@ -1371,8 +1616,9 @@ final class Session {
         for node in nodes { if let id = node["nodeId"] as? String, byID[id] == nil { byID[id] = node } }
         for depth in 0... {
             if let backend = current["backendDOMNodeId"] as? Int {
-                let (name, attributes, _, _) = try describe(backend, handle)
+                let (name, attributes, _, _, _) = try describe(backend, handle)
                 guard !frameOwners.contains(name) else { throw Outcome.inFrame }
+                guard !dropDown(name, attributes) else { throw Outcome.chooseOption }
                 guard name != "LABEL", attributes["usemap"] == nil, !opensTab(name, attributes, control: true)
                 else { throw Outcome.opensTab }
             }
@@ -1388,13 +1634,16 @@ final class Session {
         return try strike(handle, across, downward)
     }
 
+    // `held` is for what happens while the button is down in a drag.
+    private func mouse(_ handle: Handle, _ kind: String, _ x: Double, _ y: Double, held: Bool = false) throws {
+        let moves = kind == "mouseMoved"
+        var event: Fields = ["type": kind, "x": x, "y": y, "button": moves && !held ? "none" : "left", "clickCount": moves ? 0 : 1]
+        if held { event["buttons"] = 1 }
+        _ = try link.call(.mouse, event, on: handle.channel, until: deadline)
+    }
+
     private func strike(_ handle: Handle, _ x: Double, _ y: Double) throws -> [String] {
-        try send(handle) {
-            for (kind, button, count) in [("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 1)] {
-                _ = try self.link.call(.mouse, ["type": kind, "x": x, "y": y, "button": button, "clickCount": count],
-                                       on: handle.channel, until: self.deadline)
-            }
-        }
+        try send(handle) { for kind in ["mouseMoved", "mousePressed", "mouseReleased"] { try self.mouse(handle, kind, x, y) } }
         return ["CLICKED"]
     }
 
@@ -1405,7 +1654,9 @@ final class Session {
         _ = try prove(handle)
         let (element, node, _) = try locate(handle, index)
         guard editable.contains(element.role), !flag(node, "disabled"), !flag(node, "readonly") else { throw Outcome.notEditable }
-        guard !protected(try describe(element.backend, handle).attributes) else { throw Outcome.protectedField }
+        let field = try describe(element.backend, handle)
+        guard !dropDown(field.name, field.attributes) else { throw Outcome.chooseOption }
+        guard !protected(field.attributes) else { throw Outcome.protectedField }
         _ = try scripted(handle) {
             try self.link.call(.focus, ["backendNodeId": element.backend], on: handle.channel, until: self.deadline)
         }.get()
