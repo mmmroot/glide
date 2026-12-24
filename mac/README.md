@@ -221,7 +221,7 @@ echo 'quit' | build/glide-chrome send                        # when the work is 
 - While held, a tab reports itself as focused and visible to its own page. That ends when the session ends.
 - Not supported: several tabs with the same address (`AMBIGUOUS`), content of nested frames and of frames of the page's own site, a button in such a frame that asks for a file (`IN_FRAME`), several files at once, dragging in a frame, from one tab to another or onto something that is not listed, and following a tab to another site.
 - Before every command the session checks that the Chrome it validated at the start is still running, at the same path and with the same signature. This runs beside the first readings of the command: until it has passed nothing is sent but questions that change nothing, and no reply is given; when it fails, what was read is thrown away. Starting a session needs exactly one running Chrome; another process with Chrome's bundle id that appears later does not end the session, a restarted or replaced Chrome does (`CHROME_UNAVAILABLE`). So does a closed debugging connection: from the moment it is noticed nothing more is sent, also not to close or release tabs, and the command ends `CHROME_UNAVAILABLE`. When the check between two commands finds this, or closes a window, the session waits for one more command and reports it there.
-- Speed, measured on the loopback fixture with Chrome 159 (`mac/tests/fixture/journey.py` measures it again; 22 December 2026, on a busy machine): a click or text entry answers in 25 to 50 ms, a key press in 10 to 25 ms, reading a page in 8 to 20 ms.
+- Speed, measured on the loopback fixture with Chrome 159 (`mac/tests/fixture/journey.py` measures it again; 24 December 2026, on a busy machine): a command answers in about 5 ms (median of clicks, text entries, key presses and readings); on ordinary pages a click takes 7 ms when the pointer rests on the button already and about 18 ms when it has to go there, a text entry about 12 ms.
 - Eight handles (tabs and frames), 15 seconds per command, and `session` ends after ten minutes without a command (`serve` does not). If the process is killed outright (SIGKILL, or SIGHUP when its terminal closes), tabs it opened stay open and a `serve` leaves its socket behind; the next `serve` replaces it, and `send` answers `NO_SESSION` meanwhile. Its pictures stay too, until the first picture of a later session removes them.
 
 ## iOS apps, in a simulator
@@ -242,10 +242,10 @@ The simulator is always named by its identifier; Glide never picks one and never
 |---|---|
 | `observe` | Lists the screen: controls, headings and texts, each with a name of five characters. `observe 401` goes on from line 401. |
 | `find some words` | Only the lines that hold all these words, or `NOT_FOUND`. |
-| `tap k3m9x` | Touches that control. |
+| `tap k3m9x` | Touches that control. `tap "Gift wrap"` does it by its label: the whole label, or the start of only one control's (`AMBIGUOUS` when several share it). `type` and `scroll` take a label too. |
 | `type k3m9x some text` | Replaces the content of that text field. |
 | `key Enter` | Enter, Escape, Backspace, Tab or Space. |
-| `scroll down` | Also `up`, `left`, `right`: moves on by up to half a screen. `scroll down k3m9x` does it over that control. |
+| `scroll down` | Also `up`, `left`, `right`: moves on by about half a screen. `scroll down k3m9x` does it over that control. |
 | `home` | The Home button. |
 | `open com.apple.Preferences` | Starts an app, or opens an address such as `https://…` or an app's own scheme. |
 | `picture` | Stores a picture of a screen that tells nothing, one pixel per point: `PICTURE <width> <height> <path>` (one per simulator, in Glide's private folder, replaced by the next). Otherwise `READ_INSTEAD`; `picture anyway` takes it all the same. |
@@ -260,8 +260,9 @@ tap k3m9x               - [k3m9x] switch "Gift wrap" off
 ```
 
 - **Names.** A name follows from what a control is (its process, role, label and identifier; for look-alikes also their place), so it stays the same from one run to the next and when the control moves. A control that is gone or was renamed is `STALE`, never another control.
-- **Only what is there is touched.** The screen is read again right before each step. `OFF_SCREEN`: scroll first. `OBSCURED`: something else is at that spot, or a part of another process, such as the content of a home-screen widget; `point` touches a spot whatever is there.
-- **What an app does not tell itself**, a web page in it, a share sheet, another app's sheet or a system prompt, is found by asking what is at the points left over. That takes about a second for a page. `PARTLY` means the answers came so slowly that not every point was asked. Parts of less than about 13 by 26 points can be missed.
+- **Only what is there is touched.** Right before each step the screen is looked at again, unless the display drew nothing since the last reply; what is at the spot is asked in any case. `OFF_SCREEN`: scroll first. `OBSCURED`: something else is at that spot, or a part of another process, such as the content of a home-screen widget; `point` touches a spot whatever is there.
+- **What an app does not tell itself** is found by asking what is at the points left over: a tab bar or a row of days that names none of its parts (parts of less than about 20 by 26 points can be missed), a share sheet, another app's sheet or a system prompt (13 by 26). A web page names its parts, also small ones, and each is asked for where it says it is; a page with a frame in it is searched by points as well, which takes a second or two. `PARTLY` means the answers came so slowly that not every point was asked.
+- **Speed**, measured on an app's screens with iOS 27.0 (24 December 2026, on a busy machine): a tap answers in about 0.7 s, of which the app's own change takes about 0.4 s and 0.3 s make sure that nothing follows; a scroll in about 1.3 s, a listing in 0.1 to 0.3 s. Commands in one run are quicker than a run for each, which adds about 0.4 s.
 - **A list tells about what the screen shows.** Scroll for more.
 - **Text** is checked after typing: `TEXT_DIFFERS` when the field does not hold exactly it (it may format what it gets, send itself off when it is full, or have lost the focus). A protected field is typed into key by key, each one confirmed by the number of dots before the next is sent, so that a password does not go on in another field; it needs plain ASCII and a US keyboard layout in the simulator, and neither its content nor what was typed is ever told. Use test accounts only.
 - The on-screen keyboard is one line, `keyboard`. The status bar is left out.
