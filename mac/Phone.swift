@@ -407,7 +407,12 @@ final class Phone {
         if ref.count > 2, ref.hasPrefix("\""), ref.hasSuffix("\"") {
             let controls = reading.parts.filter { !containers.contains($0.role) && !["AXStaticText", "AXHeading", "AXImage"].contains($0.role) }
             let label = { (part: Part) in quoted(part.label, limit: 500) }
-            let found = [controls.filter { label($0) == ref }, reading.parts.filter { label($0) == ref },
+            // An empty field without a label shows a word that says what it is for, and tells it as its value.
+            let shows = { (part: Part) in
+                fields.contains(part.role) && part.subrole != "AXSecureTextField" && part.label.allSatisfy(\.isWhitespace)
+                    && quoted(part.value, limit: 500) == ref
+            }
+            let found = [controls.filter { label($0) == ref }, controls.filter(shows), reading.parts.filter { label($0) == ref },
                          controls.filter { label($0).hasPrefix(ref.dropLast()) }].first { !$0.isEmpty } ?? []
             guard found.count < 2 else { throw Outcome.ambiguous }
             guard let one = found.first else { throw Outcome.notFound }
@@ -534,7 +539,9 @@ final class Phone {
             if moved { (since, whole) = (now(), nil) }
             last = next ?? last
             let same = last?.glance == before?.glance && last?.app.key == before?.app.key, resting = last != nil && now() - since >= 0.3
-            if let whole, resting, !same || now() - begun >= 1.5 && !opening, !(opening && whole.reading.onItsWay) {
+            // While an alert fades away, the app under it tells nothing for a moment.
+            let between = whole?.reading.entries.isEmpty == true && before?.entries.isEmpty == false && now() - begun < 2
+            if let whole, resting, !same || now() - begun >= 1.5 && !opening, !(opening && whole.reading.onItsWay), !between {
                 self.last = whole
                 return (whole.reading, true)
             }

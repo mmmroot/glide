@@ -422,6 +422,21 @@ enum PhoneTests {
         fake.onTouch = { _ in fake.listed = [part(9, "AXHeading", "Done", 0, 100)] }
         let screen = one.run("tap \(ref("Help", one))").lines
         expect(screen.first == "NEW SCREEN" && screen.contains { $0.contains("Done") }, "another screen is told whole: \(screen)")
+        // An alert that fades away: for a moment nothing is told, neither it nor the app under it.
+        fake.onTouch = { _ in
+            let due = fake.clock + 1
+            fake.listed = []
+            fake.onTime = { if $0 >= due { fake.listed = [part(10, "AXButton", "New", 0, 100)] } }
+        }
+        let under = one.run("tap \(ref("Done", one))").lines
+        expect(under.contains { $0.contains("New\"") }, "what is under the alert: \(under)")
+        fake.onTime = { _ in }
+        fake.onTouch = { _ in fake.listed = [] }
+        var begun = fake.clock
+        let none = one.run("tap \(ref("New", one))").lines
+        expect(none.first == "NEW SCREEN" && fake.clock - begun < 3, "a screen that tells nothing is told as that, soon: \(none) \(fake.clock - begun)")
+        begun = fake.clock
+        expect(one.run("point 10 10").ok && fake.clock - begun < 2, "and is not waited for again: \(fake.clock - begun)")
         // Opening an app passes over iOS itself, and a page that comes late is waited for.
         let due = fake.clock + 3
         fake.app.label = " "
@@ -503,6 +518,19 @@ enum PhoneTests {
         fake.listed[3].label = "Size 6\" tall"
         expect(one.run("type \"Size 6\\\" tall\" 72 cm").ok && fake.listed[3].value == "72 cm", "a label with a quotation mark and a space: \(fake.listed[3].value)")
         fake.listed[3].label = "Full name"
+        // An empty field without a label shows a word of its own, which is its value.
+        let named = fake.listed
+        (fake.listed[3].label, fake.listed[3].value) = ("", "Title")
+        fake.listed.append(part(97, "AXHeading", "Title", 0, 660))
+        expect(one.run("type \"Title\" Tea").ok && fake.listed[3].value == "Tea", "a field by the word it shows: \(fake.listed[3].value)")
+        expect(last("type \"Tit\" Tea", one) == "NOT_FOUND", "not by a part of what it holds")
+        (fake.listed[3].value, fake.listed[3].subrole) = ("Title", "AXSecureTextField")
+        expect(touched("tap \"Title\"") == 680, "what a protected field holds is no label")
+        (fake.listed[3].label, fake.listed[3].subrole) = ("Full name", "")
+        expect(touched("tap \"Title\"") == 680, "nor what was written into a field that has one")
+        (fake.listed[3].label, fake.listed[3].role) = ("", "AXSlider")
+        expect(touched("tap \"Title\"") == 680, "nor what another control is set to")
+        fake.listed = named
         // An identifier that comes late changes the name, not the control.
         let early = ref("later", one)
         fake.listed[2].id = "pay.later"
