@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Glide forms page</title>
+<style>.box { width: 90px; height: 40px; border: 1px solid; user-select: none; }</style></head>
+<body>
+<h1>Glide forms page</h1>
+<p id="got">got nothing</p>
+<label>Month <select id="month"><option>January</option><option>June</option><option>July</option><option disabled>Never</option>
+<optgroup label="Later" disabled><option>Much later</option></optgroup></select></label>
+<label>Many <select id="many" multiple size="3"><option>Alpha</option><option>Beta</option></select></label>
+<fieldset disabled><label>Locked <select><option>Shut</option><option>Bolt</option></select></label></fieldset>
+<p><input type="file" id="direct" aria-label="Direct"></p>
+<input type="file" id="behind" hidden>
+<button type="button" id="pick">Choose a picture</button>
+<button type="button" id="slowpick">Choose later</button>
+<button type="button" id="none">No file</button>
+<div class="box" role="button" id="handle">Handle</div>
+<div class="box" role="button" id="card" draggable="true">Card</div>
+<div class="box" role="button" id="bin">Bin</div>
+<button type="button" id="over">Over</button><span id="shown" hidden>Only while pointed at</span>
+<button type="button" id="soon">Soon</button>
+<div style="height:3000px"></div>
+<div class="box" role="button">Far away</div>
+<script>
+let count = 0, from = null;
+const tell = (what, event) => { got.textContent = `got ${++count} ${what} ${event.isTrusted}`; };
+for (const menu of [month, many]) for (const kind of ['input', 'change'])
+  menu.addEventListener(kind, e => tell(`${kind} ${[...menu.selectedOptions].map(o => o.text)}`, e));
+const file = async e => tell(`file ${e.target.id} ${await e.target.files[0].text()}`, e);
+direct.onchange = behind.onchange = file;
+pick.onclick = () => behind.click();
+slowpick.onclick = () => setTimeout(() => behind.click(), 700);
+handle.onmousedown = e => { from = e; };
+addEventListener('mousemove', e => { if (from && e.buttons !== 1) from = null; });
+addEventListener('mouseup', e => { if (from && bin.contains(e.target)) tell('handle', e); from = null; });
+card.ondragstart = e => e.dataTransfer.setData('text/plain', 'the card');
+bin.ondragenter = bin.ondragover = e => e.preventDefault();
+bin.ondrop = e => { e.preventDefault(); tell(e.dataTransfer.getData('text/plain'), e); };
+over.onmouseenter = () => { shown.hidden = false; };
+over.onmouseleave = () => { shown.hidden = true; };
+soon.onclick = () => setTimeout(() => { soon.textContent = 'Now it is here'; }, 6000);
+</script>
+</body>
+</html>
