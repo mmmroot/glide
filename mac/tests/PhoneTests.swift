@@ -41,11 +41,13 @@ final class FakePhone: PhoneScreen {
     func again(_ part: Part) throws -> Part? {
         var now = listed.first { $0.key == part.key }
         if let became { now?.key = became }
+        if now?.subrole == "AXSecureTextField" { now?.value = "" }
         return now
     }
     func turn() throws -> Turn { turned }
     var drew: Double?
     func drawn() -> TimeInterval? { drew }
+    var deaf = 0        // How many texts it still lets go by.
     var readied = 0
     func ready() { readied += 1 }
     func touch(_ spot: CGPoint, _ contact: Contact) throws {
@@ -58,6 +60,7 @@ final class FakePhone: PhoneScreen {
     }
     func set(_ text: String, in part: Part) throws {
         did.append("set \(text)")
+        if deaf > 0 { deaf -= 1; return }
         guard let place = listed.firstIndex(where: { $0.key == part.key }) else { return }
         if part.subrole == "AXSecureTextField" { listed[place].held = text.count } else { listed[place].value = text }
     }
@@ -344,12 +347,49 @@ enum PhoneTests {
         expect(last("type \(name) SAME", one) == "TEXT_DIFFERS", "a field that made something else of it, though another one holds the text")
         fake.onKey = onKey
 
+        // An app that lets the text go by gets it again; one where something happened does not.
+        for deaf in [1, 2] {
+            (fake.did, fake.deaf, fake.listed[0].value) = ([], deaf, "Name")
+            expect(one.run("type \(name) Ann").ok && fake.did == Array(repeating: "set Ann", count: deaf + 1) + ["key 27", "key 42"], "a text that went by: \(fake.did)")
+        }
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
+        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "set Ann", "set Ann"], "again twice at most: \(fake.did)")
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 9, "Name")
+        expect(last("type \(name) 1234", one) == "TEXT_DIFFERS" && fake.did == ["set 1234"], "a code only once: \(fake.did)")
+        (fake.did, fake.deaf, fake.listed[2].held) = ([], 9, 3)
+        expect(last("type \(code) aB1!", one) == "TEXT_DIFFERS" && fake.did == ["set "], "a protected field only once: \(fake.did)")
+        fake.listed[2].held = 0
+        // Not when the focus left, the field is gone or became another kind, another element took its place, or the field is one of a web page.
+        for change in [{ fake.listed[0].focused = false }, { fake.listed[0].enabled = false }, { fake.listed[0].role = "AXStaticText" },
+                       { fake.listed[0].subrole = "AXSecureTextField" }, { fake.listed.removeFirst() }, { fake.became = "1/98" }] as [() -> Void] {
+            fake.listed[0].value = ""
+            let listed = fake.listed
+            (fake.did, fake.deaf) = ([], 9)
+            fake.onTime = { _ in if fake.did == ["set Ann"], fake.listed.count == listed.count { change() } }
+            expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann"], "not set again: \(fake.did)")
+            (fake.onTime, fake.became, fake.listed) = ({ _ in }, nil, listed)
+        }
+        let own = fake.listed[0]
+        (fake.did, fake.deaf, fake.listed[0]) = ([], 9, part(1, "AXTextField", "Name", 0, 100, value: "old", pid: 2))
+        expect(last("type \"Name\" Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann"], "nor in a web page: \(fake.did)")
+        fake.listed[0] = own
+        (fake.did, fake.deaf, fake.listed[0].value) = ([], 0, "")
+        var full: Double?
+        fake.onTime = { if fake.listed[0].value == "Full", full == nil { full = $0 }; if let full, $0 > full + 0.05 { fake.listed[0].value = "" } }
+        expect(last("type \(name) Full", one) == "TEXT_DIFFERS" && fake.did.filter { $0 == "set Full" }.count == 1, "a field that sent itself off: \(fake.did)")
+        fake.onTime = { _ in }
+
         // A field that takes no other key, one that writes capitals, and one of numbers.
         fake.did = []
         fake.onKey = { _, _ in }
         expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "key 27"], "nothing is taken away where nothing arrived: \(fake.did)")
         fake.onKey = { usage, shift in onKey(usage, shift); if usage == 27 { fake.listed[0].value = "AnnX" } }
         expect(one.run("type \(name) Ann").ok && fake.listed[0].value == "Ann", "a capital of the trial key")
+        fake.onKey = { usage, _ in fake.listed[0].value = usage == 42 ? String(fake.listed[0].value.dropFirst()) : "x" + fake.listed[0].value }
+        expect(one.run("type \(name) Ann").ok && fake.listed[0].value == "Ann", "the cursor before the text: \(fake.listed[0].value)")
+        fake.onKey = { usage, shift in if usage == 42 { onKey(usage, shift) } else { fake.listed[0].value = "Axnn" } }
+        fake.did = []
+        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "key 27"], "the key amid the text: \(fake.did)")
         fake.did = []
         fake.onKey = { usage, shift in if usage == 39 || usage == 42 { onKey(usage, shift) } }
         expect(one.run("type \(name) 12.50").ok && fake.did == ["set 12.50", "key 39", "key 42"], "a field of numbers: \(fake.did)")
@@ -422,6 +462,34 @@ enum PhoneTests {
         fake.onTouch = { _ in fake.listed = [part(9, "AXHeading", "Done", 0, 100)] }
         let screen = one.run("tap \(ref("Help", one))").lines
         expect(screen.first == "NEW SCREEN" && screen.contains { $0.contains("Done") }, "another screen is told whole: \(screen)")
+        // An alert that fades away: for a moment nothing is told, neither it nor the app under it.
+        fake.onTouch = { _ in
+            let due = fake.clock + 1
+            fake.listed = []
+            fake.onTime = { if $0 >= due { fake.listed = [part(10, "AXButton", "New", 0, 100)] } }
+        }
+        let under = one.run("tap \(ref("Done", one))").lines
+        expect(under.contains { $0.contains("New\"") }, "what is under the alert: \(under)")
+        fake.onTime = { _ in }
+        // The same when what comes is found only by its points, all of it.
+        fake.onTouch = { _ in
+            let due = fake.clock + 1
+            fake.listed = []
+            fake.onTime = {
+                if $0 >= due { fake.over = [part(20, "AXButton", "Pay", 0, 200, 200, 90, pid: 2)] }
+                if $0 >= due + 0.2, fake.over.count == 1 { fake.over.append(part(21, "AXButton", "Later", 0, 400, 200, 90, pid: 2)) }
+            }
+        }
+        let page = one.run("tap \(ref("New", one))").lines
+        expect(page.contains { $0.contains("Pay\"") } && page.contains { $0.contains("Later\"") }, "a page under the alert: \(page)")
+        fake.onTime = { _ in }
+        (fake.over, fake.listed) = ([], [part(10, "AXButton", "New", 0, 100)])
+        fake.onTouch = { _ in fake.listed = [] }
+        var begun = fake.clock
+        let none = one.run("tap \(ref("New", one))").lines
+        expect(none.first == "NEW SCREEN" && fake.clock - begun < 3, "a screen that tells nothing is told as that, soon: \(none) \(fake.clock - begun)")
+        begun = fake.clock
+        expect(one.run("point 10 10").ok && fake.clock - begun < 2, "and is not waited for again: \(fake.clock - begun)")
         // Opening an app passes over iOS itself, and a page that comes late is waited for.
         let due = fake.clock + 3
         fake.app.label = " "
@@ -503,6 +571,23 @@ enum PhoneTests {
         fake.listed[3].label = "Size 6\" tall"
         expect(one.run("type \"Size 6\\\" tall\" 72 cm").ok && fake.listed[3].value == "72 cm", "a label with a quotation mark and a space: \(fake.listed[3].value)")
         fake.listed[3].label = "Full name"
+        // An empty field without a label shows a word of its own, which is its value.
+        let named = fake.listed
+        (fake.listed[3].label, fake.listed[3].value) = ("", "Title")
+        expect(one.run("type \"Title\" Tea").ok && fake.listed[3].value == "Tea", "a field by the word it shows: \(fake.listed[3].value)")
+        expect(last("type \"Te\" Tea", one) == "NOT_FOUND", "not by a part of it")
+        fake.listed[3].value = "Pay l"
+        expect(touched("tap \"Pay l\"") == 320, "what a field shows whole, before the start of another label")
+        fake.listed[3].value = "Terms"
+        expect(touched("tap \"Terms\"") == 720, "what has the label, before what a field shows")
+        for change in [{ $0.subrole = "AXSecureTextField" }, { $0.label = "Full name" }, { $0.role = "AXSlider" }] as [(inout Part) -> Void] {
+            let kept = fake.listed[3]
+            fake.listed[3].value = "Title"
+            change(&fake.listed[3])
+            expect(last("tap \"Title\"", one) == "NOT_FOUND", "not a protected field, one with a label, or another control")
+            fake.listed[3] = kept
+        }
+        fake.listed = named
         // An identifier that comes late changes the name, not the control.
         let early = ref("later", one)
         fake.listed[2].id = "pay.later"

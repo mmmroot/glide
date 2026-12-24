@@ -407,7 +407,12 @@ final class Phone {
         if ref.count > 2, ref.hasPrefix("\""), ref.hasSuffix("\"") {
             let controls = reading.parts.filter { !containers.contains($0.role) && !["AXStaticText", "AXHeading", "AXImage"].contains($0.role) }
             let label = { (part: Part) in quoted(part.label, limit: 500) }
-            let found = [controls.filter { label($0) == ref }, reading.parts.filter { label($0) == ref },
+            // An empty field without a label shows a word that says what it is for, and tells it as its value, like a text in it.
+            let shows = { (part: Part) in
+                fields.contains(part.role) && part.subrole != "AXSecureTextField" && part.label.allSatisfy(\.isWhitespace)
+                    && quoted(part.value, limit: 500) == ref
+            }
+            let found = [controls.filter { label($0) == ref }, reading.parts.filter { label($0) == ref }, controls.filter(shows),
                          controls.filter { label($0).hasPrefix(ref.dropLast()) }].first { !$0.isEmpty } ?? []
             guard found.count < 2 else { throw Outcome.ambiguous }
             guard let one = found.first else { throw Outcome.notFound }
@@ -506,9 +511,27 @@ final class Phone {
             throw Outcome.differs
         }
         try screen.set(secret ? "" : text, in: part)
+        // An app can let the text go by without a word, however long one waits before. It is set again, twice at most, and only where
+        // nothing is seen to happen. A field that sends itself off and is empty again at once looks the same: that is one for a
+        // code, so a text without letters is never set again.
+        if !secret, part.value != text, text.contains(where: \.isLetter), part.pid == before.app.pid {
+            for _ in 0..<2 {
+                let set = now()
+                var ignored = true
+                while ignored, now() - set < 0.3 {
+                    pause(0.02)
+                    ignored = try screen.again(part).map {
+                        $0.key == part.key && $0.role == part.role && $0.subrole == part.subrole && $0.enabled && $0.focused && $0.value == part.value
+                    } ?? false
+                }
+                guard ignored else { break }
+                try screen.set(text, in: part)
+            }
+        }
         try holds { secret ? $0.held == 0 : $0.value == text }
         try screen.press(usage: text.contains(where: \.isLetter) ? 27 : 39, shift: false)
-        try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && $0.value.hasPrefix(text) }
+        // The cursor can be before the text as well as after it, and the key is taken away where it was typed.
+        try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && ($0.value.hasPrefix(text) || $0.value.hasSuffix(text)) }
         try screen.press(usage: 42, shift: false)
         if secret {
             try holds { $0.held == 0 }
@@ -534,13 +557,18 @@ final class Phone {
             if moved { (since, whole) = (now(), nil) }
             last = next ?? last
             let same = last?.glance == before?.glance && last?.app.key == before?.app.key, resting = last != nil && now() - since >= 0.3
-            if let whole, resting, !same || now() - begun >= 1.5 && !opening, !(opening && whole.reading.onItsWay) {
+            // While an alert fades away, the app under it tells nothing for a moment.
+            let between = whole?.reading.entries.isEmpty == true && before?.entries.isEmpty == false && now() - begun < 2
+            if let whole, resting, !same || now() - begun >= 1.5 && !opening, !(opening && whole.reading.onItsWay), !between {
                 self.last = whole
                 return (whole.reading, true)
             }
             if now() - begun >= 6 { return (try look(), resting) }
+            // What a quick look does not find may have come: asked everywhere again.
+            if between, resting { whole = nil; pause(0.05) }
             if moved || whole != nil { pause(0.05); continue }
             guard let reading = try? read(own: next?.own) else { pause(0.05); continue }
+            if between, !reading.entries.isEmpty { since = now() }
             whole = (reading, started)
             (spots, wide) = (reading.spots, opening || reading.foreign)
         }
