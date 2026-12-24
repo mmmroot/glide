@@ -530,7 +530,8 @@ final class Phone {
         }
         try holds { secret ? $0.held == 0 : $0.value == text }
         try screen.press(usage: text.contains(where: \.isLetter) ? 27 : 39, shift: false)
-        try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && $0.value.hasPrefix(text) }
+        // The cursor can be before the text as well as after it, and the key is taken away where it was typed.
+        try holds { secret ? $0.held == 1 : $0.value.count == text.count + 1 && ($0.value.hasPrefix(text) || $0.value.hasSuffix(text)) }
         try screen.press(usage: 42, shift: false)
         if secret {
             try holds { $0.held == 0 }

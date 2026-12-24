@@ -385,6 +385,11 @@ enum PhoneTests {
         expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "key 27"], "nothing is taken away where nothing arrived: \(fake.did)")
         fake.onKey = { usage, shift in onKey(usage, shift); if usage == 27 { fake.listed[0].value = "AnnX" } }
         expect(one.run("type \(name) Ann").ok && fake.listed[0].value == "Ann", "a capital of the trial key")
+        fake.onKey = { usage, _ in fake.listed[0].value = usage == 42 ? String(fake.listed[0].value.dropFirst()) : "x" + fake.listed[0].value }
+        expect(one.run("type \(name) Ann").ok && fake.listed[0].value == "Ann", "the cursor before the text: \(fake.listed[0].value)")
+        fake.onKey = { usage, shift in if usage == 42 { onKey(usage, shift) } else { fake.listed[0].value = "Axnn" } }
+        fake.did = []
+        expect(last("type \(name) Ann", one) == "TEXT_DIFFERS" && fake.did == ["set Ann", "key 27"], "the key amid the text: \(fake.did)")
         fake.did = []
         fake.onKey = { usage, shift in if usage == 39 || usage == 42 { onKey(usage, shift) } }
         expect(one.run("type \(name) 12.50").ok && fake.did == ["set 12.50", "key 39", "key 42"], "a field of numbers: \(fake.did)")
