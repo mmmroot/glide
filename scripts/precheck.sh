@@ -15,10 +15,17 @@ fi
 python3 -B examples/twetris/test_play.py
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-options=(-swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors)
-swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/Serve.swift mac/GlideChrome.swift -o "$tmp/glide-chrome"
-swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/Serve.swift mac/Phone.swift mac/GlideIOS.swift -o "$tmp/glide-ios"
-swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/Serve.swift mac/tests/PolicyTests.swift mac/tests/SessionTests.swift mac/tests/ServeTests.swift -o "$tmp/tests"
+# -O: tested as it is built for use.
+options=(-O -swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors)
+shared=(mac/Policy.swift mac/Session.swift mac/Serve.swift)
+# The four programs are built side by side; one that fails stops the check.
+builds=()
+swiftc "${options[@]}" "${shared[@]}" mac/GlideChrome.swift -o "$tmp/glide-chrome" & builds+=($!)
+swiftc "${options[@]}" "${shared[@]}" mac/Phone.swift mac/GlideIOS.swift -o "$tmp/glide-ios" & builds+=($!)
+swiftc "${options[@]}" "${shared[@]}" mac/tests/{Policy,Session,Serve}Tests.swift -o "$tmp/tests" & builds+=($!)
+swiftc "${options[@]}" "${shared[@]}" mac/Phone.swift mac/tests/PhoneTests.swift -o "$tmp/phone-tests" & builds+=($!)
+failed=0
+for build in "${builds[@]}"; do wait "$build" || failed=1; done
+(( failed == 0 )) || exit 1
 "$tmp/tests"
-swiftc "${options[@]}" mac/Policy.swift mac/Session.swift mac/Serve.swift mac/Phone.swift mac/tests/PhoneTests.swift -o "$tmp/phone-tests"
 "$tmp/phone-tests"
