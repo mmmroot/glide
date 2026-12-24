@@ -1207,10 +1207,17 @@ final class Session {
     }
 
     // No step reaches a tab that is gone or that now shows another origin than the one the operator named.
+    // While a page changes to the next, Chrome can tell an empty address for a moment (2 of 40 links on Chrome 159).
+    // That is no other site yet and no proof either, so it is asked again, for at most a second.
     private func prove(_ handle: Handle) throws -> [Tab] {
-        let all = try tabs()
-        try check(handle, all)
-        return all
+        let end = desk.now() + 1
+        while true {
+            let all = try tabs()
+            do {
+                try check(handle, all)
+                return all
+            } catch Outcome.incomplete where desk.now() < end { desk.pause(0.02) }
+        }
     }
 
     // The same for a frame, which must also still sit in its tab, itself on its own origin.
@@ -1222,6 +1229,7 @@ final class Session {
             parent = outer.target
         }
         guard let tab = all.first(where: { $0.id == handle.target && $0.parent == parent }) else { throw Outcome.gone }
+        guard !tab.url.isEmpty else { throw Outcome.incomplete }
         guard Origin(tab.url) == handle.origin else { throw Outcome.leftSite }
     }
 
@@ -1363,15 +1371,15 @@ final class Session {
         begin()
         // An option of a drop-down has no place on the page: it is looked at before anything scrolls.
         if ["option", "combobox"].contains(role), try choose(handle, index) { return ["CHOSEN"] }
-        let (_, node, nodes) = try reach(handle, index)
-        if let address = try opening(node, nodes, handle) {
+        let found = try reach(handle, index)
+        if let address = try opening(found.1, found.2, handle) {
             // (From a frame nothing is opened: the page may have forbidden the frame to open tabs.)
             guard handle.tab == nil, address.utf8.count <= 2048, Origin(address) == handle.origin,
                   address.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }),
                   handles.count < 8 else { throw Outcome.opensTab }
             return ["OPENED h\(try create(address, handle.origin))"]
         }
-        try strike(handle, index, on: root(nodes))
+        try strike(handle, index, found)
         return ["CLICKED"]
     }
 
@@ -1503,9 +1511,9 @@ final class Session {
         for target in targets { _ = try scroll(handle, to: target).get() }
         // Nothing scrolls from here on, and both must be in the window as it is.
         let sight = try sight(handle), nodes = try tree(handle)
-        let places = try ends.map { index in
-            let (element, node, _) = try locate(handle, index, in: nodes)
-            guard try opening(node, nodes, handle) == nil else { throw Outcome.opensTab }
+        let found = try ends.map { try locate(handle, $0, in: nodes) }
+        let places = try found.map { element, node, _ in
+            try opensNothing(node, nodes, handle)
             return try aim(handle, element)
         }
         guard try self.sight(handle) == sight else { throw Outcome.stale }
@@ -1518,7 +1526,7 @@ final class Session {
         }
         _ = try link.call(.interceptDrags, ["enabled": true], on: handle.channel, until: deadline)
         try send(handle) {
-            guard try self.point(handle, at: start) else { throw Outcome.obscured }
+            guard try self.point(handle, at: start, { for end in found { try self.opensNothing(end.1, nodes, handle) } }) else { throw Outcome.obscured }
             self.link.expectingDrag = handle.channel
             let moved = Result {
                 try self.mouse(handle, "mousePressed", start.x, start.y, held: true)
@@ -1559,15 +1567,15 @@ final class Session {
             guard !flag(node, "disabled"), own.attributes["disabled"] == nil else { throw Outcome.notEditable }
             return try fill(field.backend)
         }
-        let (_, control, nodes) = try reach(handle, index)
-        guard try opening(control, nodes, handle) == nil else { throw Outcome.opensTab }
+        let found = try reach(handle, index)
+        try opensNothing(found.1, found.2, handle)
         var filled = false
         defer {
             if link.chooser != nil, !filled { link.notes.append("FILE_PICKER_BLOCKED") }
             link.expectingChooser = nil
         }
         // Only a chooser that opens once the pointer is there is this command's.
-        try strike(handle, index, on: root(nodes)) { self.link.expectingChooser = handle.channel }
+        try strike(handle, index, found) { self.link.expectingChooser = handle.channel }
         let end = desk.now() + 2
         while link.chooser == nil, desk.now() < end {
             desk.pause(0.05)
@@ -1576,7 +1584,7 @@ final class Session {
         guard let chooser = link.chooser else { throw Outcome.noFileField }
         // It can be a field of another document in the same process, perhaps another site's, or of the page the click led to.
         guard chooser["frameId"] as? String == handle.target else { throw Outcome.inFrame }
-        guard let page = root(nodes), root(try tree(handle)) == page else { throw Outcome.stale }
+        guard let page = root(found.2), root(try tree(handle)) == page else { throw Outcome.stale }
         guard let field = chooser["backendNodeId"] as? Int else { throw Outcome.noFileField }
         let reply = try fill(field)
         filled = true
@@ -1654,23 +1662,26 @@ final class Session {
 
     // Moves the pointer to a place and answers whether the page still shows the same there. The page can react to the
     // pointer before anything is pressed: a menu that was open under it closes, and what stood below moves up. It can
-    // also open a window or go elsewhere, so the last exchange before the press is the proof.
-    private func point(_ handle: Handle, at place: Aim) throws -> Bool {
+    // also open a window or go elsewhere, so the proof comes before the look, and again as the last exchange before the
+    // press. `again` checks what the place alone does not tell.
+    private func point(_ handle: Handle, at place: Aim, _ again: () throws -> Void) throws -> Bool {
         try mouse(handle, "mouseMoved", place.x, place.y)
         watch(handle)
+        _ = try prove(handle)
         guard try sight(handle) == place.sight,
               let hit = try? link.call(.hit, place.spot, on: handle.channel, until: deadline), hit["frameId"] as? String == handle.target,
               let top = hit["backendNodeId"] as? Int, place.nodes.contains(top) else { return false }
         do { try uncovered(handle, place.sight, place.x, place.y) } catch Outcome.obscured { return false }
+        try again()
         _ = try prove(handle)
         return true
     }
 
     // One click. False, and nothing pressed, when the page moved something else under the pointer.
-    private func strike(_ handle: Handle, at place: Aim, _ ready: () -> Void = {}) throws -> Bool {
+    private func strike(_ handle: Handle, at place: Aim, _ ready: () -> Void = {}, again: () throws -> Void = {}) throws -> Bool {
         var still = false
         try send(handle) {
-            still = try self.point(handle, at: place)
+            still = try self.point(handle, at: place, again)
             guard still else { return }
             ready()
             for kind in ["mousePressed", "mouseReleased"] { try self.mouse(handle, kind, place.x, place.y) }
@@ -1678,18 +1689,27 @@ final class Session {
         return still
     }
 
-    // The same on a numbered element that was checked in the document `page`. When the page moved it, everything about
-    // it is checked again before the next try: by now it may be another control, or in a link that opens a tab.
-    private func strike(_ handle: Handle, _ index: String, on page: Int?, _ ready: () -> Void = {}) throws {
+    // The same on a numbered element that was checked in this reading of the page. Nothing around it may have become a
+    // link that opens a tab, or it a drop-down, since the pointer came. When the page moved it, everything about it is
+    // checked anew before the next try: by now it may be another control.
+    private func strike(_ handle: Handle, _ index: String, _ found: (Element, Fields, [Fields]), _ ready: () -> Void = {}) throws {
+        var (element, node, nodes) = found
         for attempt in 0..<3 {
             if attempt > 0 {
-                let (_, node, nodes) = try locate(handle, index)
-                guard let page, root(nodes) == page else { throw Outcome.stale }
-                guard try opening(node, nodes, handle) == nil else { throw Outcome.opensTab }
+                let page = root(nodes)
+                _ = try prove(handle)
+                (element, node, nodes) = try locate(handle, index)
+                guard page != nil, root(nodes) == page else { throw Outcome.stale }
+                try opensNothing(node, nodes, handle)
             }
-            if try strike(handle, at: try aim(handle, try chosen(handle, index)), ready) { return }
+            if try strike(handle, at: try aim(handle, element), ready, again: { try self.opensNothing(node, nodes, handle) }) { return }
         }
         throw Outcome.obscured
+    }
+
+    // Refuses what `opening` finds, also a link that `click` could open itself.
+    private func opensNothing(_ node: Fields, _ nodes: [Fields], _ handle: Handle) throws {
+        guard try opening(node, nodes, handle) == nil else { throw Outcome.opensTab }
     }
 
     private func type(_ token: String, _ index: String, _ value: String) throws -> [String] {
@@ -1766,9 +1786,10 @@ final class Session {
     private func send(_ handle: Handle, _ input: () throws -> Void) throws {
         _ = try prove(handle)
         let sent = Result { try input() }
+        // An input that proves the tab itself on the way may have ended the session.
+        if case .failure(let error) = sent, over { throw error }
         watch(handle)
-        // (An input that proves the tab itself on the way may have ended the session.)
-        if case .failure(let error) = sent, over || (error as? Outcome) == .identity { throw error }
+        if case .failure(let error) = sent, (error as? Outcome) == .identity { throw error }
         deadline = max(deadline, desk.now() + 2)
         _ = try tabs()
         try sent.get()
