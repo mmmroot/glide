@@ -182,7 +182,14 @@ final class Phone {
     private let now: () -> TimeInterval
     private let pause: (TimeInterval) -> Void
     private var count = 0
-    private var last: (reading: Reading, begun: TimeInterval)?      // What the last step told.
+    // What the last step told.
+    private var last: (reading: Reading, begun: TimeInterval)? {
+        didSet {
+            guard let reading = last?.reading else { return }
+            for (ref, part) in zip(reading.refs, reading.parts) where part.id.isEmpty { early[ref] = part }
+        }
+    }
+    private var early = [String: Part]()    // What was named before the app gave it an identifier.
 
     init(_ screen: PhoneScreen, now: @escaping () -> TimeInterval, pause: @escaping (TimeInterval) -> Void) {
         self.screen = screen
@@ -404,7 +411,16 @@ final class Phone {
             guard let one = found.first else { throw Outcome.notFound }
             return one
         }
-        let matches = reading.refs.indices.filter { reading.refs[$0] == ref }
+        var matches = reading.refs.indices.filter { reading.refs[$0] == ref }
+        // While an app starts, its controls can get their identifiers late, and with them another name. It is the same
+        // element when nothing else a name follows from has changed, nor its place.
+        if matches.isEmpty, let known = early[ref] {
+            matches = reading.parts.indices.filter { place in
+                var part = reading.parts[place]
+                part.id = ""
+                return part.key == known.key && identity(part) == identity(known) && part.frame == known.frame
+            }
+        }
         guard ref.count == 5 else { throw Outcome.arguments }
         guard let first = matches.first else { throw Outcome.stale }
         guard matches.count == 1 else { throw Outcome.ambiguous }
